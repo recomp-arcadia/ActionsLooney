@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "status": "exploring",
+  "game": {
+    "title": "Looney Tunes: Back in Action",
+    "platform": "PS2",
+    "region": "EU",
+    "serial": "SLES-51794",
+    "boot_elf": "SLES_517.94"
+  },
+  "recompiler": {
+    "engine": "ran-j/PS2Recomp",
+    "submodule": "external/PS2Recomp"
+  },
+  "targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
+}

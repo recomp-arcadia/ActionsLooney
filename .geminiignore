@@ -1,0 +1,15 @@
+generated/
+build/
+out/
+external/
+assets/
+dumps/
+logs/
+*.iso
+*.ISO
+*.chd
+*.CHD
+*.bin
+*.cue
+*.elf
+SLES_517.94

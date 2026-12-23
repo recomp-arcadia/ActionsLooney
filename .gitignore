@@ -1,0 +1,28 @@
+# Clean-Room / BYOG exclusions
+generated/
+build/
+out/
+assets/
+dumps/
+logs/
+*.iso
+*.ISO
+*.chd
+*.CHD
+*.bin
+*.cue
+*.elf
+SLES_517.94
+
+# CMake / IDE / OS artifacts
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.DS_Store
+Thumbs.db
