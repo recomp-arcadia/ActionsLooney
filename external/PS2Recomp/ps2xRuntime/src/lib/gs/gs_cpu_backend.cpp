@@ -1443,8 +1443,32 @@ void GSCpuBackend::AddRasterStats(const RasterStats &stats)
     s.bigInsidePixels.fetch_add(stats.bigInsidePixels, std::memory_order_relaxed);
 }
 
+extern std::atomic<uint64_t> g_perfGsUploadNanos;
+extern std::atomic<uint64_t> g_perfGsRasterNanos;
+extern std::atomic<uint64_t> g_perfGsReadbackNanos;
+extern std::atomic<uint64_t> g_perfGsPresentNanos;
+
+namespace
+{
+    struct PerfNanosScope
+    {
+        std::atomic<uint64_t> &target;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        explicit PerfNanosScope(std::atomic<uint64_t> &t) : target(t) {}
+        ~PerfNanosScope()
+        {
+            target.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - start)
+                                          .count()),
+                std::memory_order_relaxed);
+        }
+    };
+}
+
 void GSCpuBackend::FlushPendingUnlocked(FlushReason reason)
 {
+    PerfNanosScope perfScope(g_perfGsRasterNanos);
     FlushPendingAsyncUnlocked(reason);
     WaitInFlightUnlocked();
 }
@@ -2290,6 +2314,7 @@ void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, u
 
 void GSCpuBackend::SnapshotVramNow(std::vector<uint8_t> &out) const
 {
+    PerfNanosScope perfScope(g_perfGsReadbackNanos);
     std::lock_guard<std::mutex> lock(m_mutex);
     const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Readback);
     if (!m_vram || m_vramSize == 0u)
@@ -4058,6 +4083,7 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 
 void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
 {
+    PerfNanosScope perfScope(g_perfGsUploadNanos);
     std::lock_guard<std::mutex> lock(m_mutex);
     const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
@@ -4461,6 +4487,7 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
 
 PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
 {
+    PerfNanosScope perfScope(g_perfGsPresentNanos);
     // Snapshot local memory under the backend lock, then perform the expensive
     // display conversion without holding the producer-side raster lock.
     thread_local std::vector<uint8_t> snapshot;

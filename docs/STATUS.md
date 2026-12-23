@@ -1,23 +1,27 @@
 # Status — Looney Tunes: Back in Action (SLES-51794)
 
 - **Target:** PS2 EU (`SLES-51794`), Boot-ELF: `SLES_517.94`
-- **Phase:** `main-menu-gpu-60fps` (**FMVs & 3D Main Menu locked 60.0 FPS on Vulkan via SDL3 GPU backend**; Memory Card save/reload verified; `external/PS2Recomp` directly vendored in main repo)
+- **Phase:** `gpu-vulkan-async-accurate` (**`sdlgpu (vulkan, scale=1x, async)` active & visually accurate**; intro/FMVs locked `60.0 FPS`; 3D Main Menu `29–30 guest_vps`, now **VU1-interpreter bound**)
 
-## Completed (Cycles 38–47)
-- **Cycles 38–45**: DMAC/IPU/Scratchpad fast-paths, `thbase` alarms, FFmpeg `sceMpeg` HLE (60 FPS FMVs), `kMpegProgramEnd` multi-video transition, missing vtable epilogues, `$vf0` write protection, GS span rejection.
-- **Cycle 46**: Sony MCFS 1.2.0.0 Memory Card pre-format + ECC, `kMaxCallInstructions=32M` (full save/reload verified), VU1 denormal-safe `MAX`/`MINI`/`LOI` (0 vertex explosions), VU1/VIF1 SSE2 fast paths (`338 -> 61 ns/step`).
-- **Cycle 47 (SDL3 GPU Backend & Clean PS2Recomp Patch System RESOLVED)**:
-  - **Clean Submodule Patch System**: Exported all 40 `external/PS2Recomp` modifications into 4 patches under `patches/ps2recomp/` (`0001`–`0004`), applied automatically at configure via `cmake/framework_patches.cmake`. `external/PS2Recomp` stays pinned at upstream `a25c97a` (`ignore = dirty` in `.gitmodules`).
-  - **SDL3 GPU Backend (`thirdparty/dq8-gfx`)**: Vendored `dq8-gfx` (from DQ8-Recompiled / Rogue Galaxy Recompiled) with `ps2recomp_compat.h` shim for `ran-j/PS2Recomp` + MSVC. Wired into `src/game_overrides/sles_51794/main.cpp` (default GPU, `LTBIA_GS=sw` fallback, `LTBIA_GS_SCALE=1..4`).
-  - **Verified (`logs/boot_sdlgpu_65s.log`)**: Initializes `sdlgpu (vulkan)` cleanly with 0 errors; 3D main menu runs at locked **`60.0 guest_vps` / `59.8 host_fps`** (up from `24–27 guest_vps` on software GS).
-- **PS2Recomp Vendoring**: Converted `external/PS2Recomp` from a Git submodule to directly vendored source in the main repo (upstream `ran-j/PS2Recomp` @ `a25c97a`, documented in `docs/THIRD_PARTY.md`), preserving all 40 local modifications cleanly without submodule dirty-state issues.
+## Completed (Cycles 38–49)
+- **Cycles 38–46**: DMAC/IPU/Scratchpad fast-paths, `thbase` alarms, FFmpeg `sceMpeg` (60 FPS FMVs), MCFS 1.2.0.0 Memory Card + ECC, VU1 denormal-safe SSE2 (`338 -> 61 ns/step`), directly vendored `external/PS2Recomp` + `thirdparty/dq8-gfx`.
+- **Cycle 48 (Real GPU GS Activation & Resolve-Storm Fix)**:
+  - Fixed silent SW overwrite in `PS2Runtime::run()` (`--gs=sw` / `LTBIA_GS=sw` explicit fallback only); added `[gs-status]` + 1 Hz `[perf]` logging to `logs/perf.log`.
+  - Fixed `sampledTexelRect`, `samplesFitSurface` (`bound-live: 0 -> 600`), and added GPU `GS_PSM_T8H` alpha expansion (`resolves: 1290 -> 120`, `submits: 1290 -> 150` per 60 frames).
+- **Cycle 49 (Blocker Fixes & Direct Main-Repo Policy)**:
+  - **No PS2Recomp Patches Policy**: Verified all 40 `external/PS2Recomp` customizations exist directly in the main repo; removed obsolete `patches/` and `cmake/framework_patches.cmake`; added rule to `AGENTS.md`.
+  - **3D Green/Yellow Tint RESOLVED (`sdlgpu_backend.cpp`)**: Fixed `colorWriteMaskFromFbmsk` for `PSMCT16` (`0xF8`/`0x80` masks) and enabled `destinationRead` on `partialMask` so `gs_draw.frag` applies bit-exact `FBMSK`. Verified pixel-accurate blue sky/logo in `logs/frame_perf_58s.png`.
+  - **Async GPU Worker (`main.cpp`)**: Added `AsyncGsBackend` offloading `SdlGpuBackend` onto a dedicated worker thread (`LTBIA_GS_ASYNC=0` to disable).
+  - **Before -> After (`logs/perf.log`)**:
+    - **Intro 3D / FMVs**: `48–54 vps` (SW) -> **locked `60.0 vps / 16.7 ms`** (`gs=10–22%`).
+    - **3D Main Menu**: `25.8 vps` (SW) -> `22–24 vps` (sync GPU) -> **`29–30 vps / 16.7 ms`** (`sdlgpu vulkan async`; `vu1=58%`, `gs=45%` parallel, `ee=72%`).
 
 ## Next Open Blockers
-1. **In-Game Gameplay & Controls Triage**:
-   Verify entering actual 3D gameplay from the `A/B/C` save slot menu on the Vulkan GPU backend (visual accuracy, character/world rendering, audio, controller input).
-2. **Optional Native SDL3 Window + High-Res Scaling**:
-   Currently `SdlGpuBackend` presents through raylib's window (`1x` default). Opening SDL3's own swapchain window would enable zero-readback `2x`/`3x`/`4x` internal resolution scaling.
+1. **3D Scene Performance (`VU1Interpreter` ~58% on GameThread)**:
+   `VU1Interpreter` is now the dominant bottleneck in 3D Main Menu (`29–30 vps`) and heavy 3D gameplay (`10–14 vps`). Next step: VU1 microprogram JIT / block compiler or SIMD micro-op fusion.
+2. **Optional Native SDL3 Swapchain Window**:
+   Eliminate remaining `~6–7%` per-frame raylib readback and enable `2x`–`4x` internal resolution scaling.
 
 ## Agent Notes (Speedup)
-- **PS2Recomp**: Directly vendored in `external/PS2Recomp` (upstream `a25c97a`, see `docs/THIRD_PARTY.md`); edit and commit changes directly in the main repo.
-- **Build**: `cmake --build build --target ltbia_recomp > logs\build.log 2>&1` (incremental rebuilds ~10–30s; avoid editing `ps2_vu1.h`/`ps2_runtime.h` to skip 197-file Unity PCH rebuild).
+- **Direct Main-Repo Policy**: Never create `patches/` for `external/PS2Recomp`; edit tracked files directly in the main repo.
+- **Build**: `cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cmake --build build --target ltbia_recomp' > logs\build.log 2>&1` (~15–30s `.cpp`-only).

@@ -22,15 +22,27 @@ uvec4 bytesAt(sampler2D source, ivec2 position) {
 
 void main() {
     uvec2 p = uvec2(gl_FragCoord.xy);
-    uint page = (params.pages.x + (p.y >> 6u) * params.pages.y + (p.x >> 7u)) & 511u;
-    uint relative = (page + 512u - params.pages.z) & 511u;
+    uint mode = params.pages.x >> 16u;
+    uint texBase = params.pages.x & 65535u;
     uint pagesPerRow = params.pages.w & 65535u;
     // An upscaled target is read at each GS pixel's sample point, the first
     // physical pixel of its block.
     uint scale = max(params.pages.w >> 16u, 1u);
-    uvec2 origin = uvec2((relative % pagesPerRow) * 64u, (relative / pagesPerRow) * 32u);
-    uvec4 place = bytesAt(placement, ivec2(p & uvec2(127u, 63u)));
-    uvec4 pixel = bytesAt(target, ivec2((origin + place.xy) * scale));
-    uint index = pixel[place.z];
+    uint index;
+    if (mode == 1u) {
+        // GS_PSM_T8H: high 8 bits (alpha) of CT32 target pixels, 64x32 page layout.
+        uint page = (texBase + (p.y >> 5u) * params.pages.y + (p.x >> 6u)) & 511u;
+        uint relative = (page + 512u - params.pages.z) & 511u;
+        uvec2 origin = uvec2((relative % pagesPerRow) * 64u, (relative / pagesPerRow) * 32u);
+        uvec4 pixel = bytesAt(target, ivec2((origin + (p & uvec2(63u, 31u))) * scale));
+        index = pixel.w;
+    } else {
+        uint page = (texBase + (p.y >> 6u) * params.pages.y + (p.x >> 7u)) & 511u;
+        uint relative = (page + 512u - params.pages.z) & 511u;
+        uvec2 origin = uvec2((relative % pagesPerRow) * 64u, (relative / pagesPerRow) * 32u);
+        uvec4 place = bytesAt(placement, ivec2(p & uvec2(127u, 63u)));
+        uvec4 pixel = bytesAt(target, ivec2((origin + place.xy) * scale));
+        index = pixel[place.z];
+    }
     outColor = texelFetch(palette, ivec2(index, 0), 0);
 }

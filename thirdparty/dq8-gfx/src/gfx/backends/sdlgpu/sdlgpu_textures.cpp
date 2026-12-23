@@ -1079,15 +1079,51 @@ void GsTextureCache::markClutReads(const GsTextureKey &key, GsPageSet &pages) co
 }
 
 bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsRegion region,
-                                      bool &handled, std::string &error) {
+                                      bool &handled, std::string &error, const GsRegion *sampled) {
     handled = false;
-    if ((key.psm & 0x3fu) != GS_PSM_T8 || (key.tbp0 & 31u) != 0u)
+    const uint32_t psm = key.psm & 0x3fu;
+    const bool isT8H = (psm == GS_PSM_T8H);
+    if ((psm != GS_PSM_T8 && !isT8H) || (key.tbp0 & 31u) != 0u)
         return true;
     GsPageSet texelPages;
-    markTexelPages(key, texelPages);
+    if (isT8H && sampled && !sampled->empty()) {
+        gsMarkPages(texelPages, key.tbp0, key.tbw, key.psm,
+                    sampled->width(), sampled->height(), sampled->x0, sampled->y0);
+    } else {
+        markTexelPages(key, texelPages);
+    }
     GsSurface *target = m_targets.nativeOwner(texelPages, true);
+    if (!target && isT8H && sampled && !sampled->empty()) {
+        // Strip up to 1 texel of bilinear padding from the sampled rect so a
+        // 448-line target is not rejected because y1 padded to 449 (next page).
+        GsRegion inner = *sampled;
+        if (inner.x1 > inner.x0 + 1u) --inner.x1;
+        if (inner.y1 > inner.y0 + 1u) --inner.y1;
+        if (inner.x1 > inner.x0 + 1u) ++inner.x0;
+        if (inner.y1 > inner.y0 + 1u) ++inner.y0;
+        texelPages.reset();
+        gsMarkPages(texelPages, key.tbp0, key.tbw, key.psm,
+                    inner.width(), inner.height(), inner.x0, inner.y0);
+        target = m_targets.nativeOwner(texelPages, true);
+    }
     if (!target)
         return true;
+
+    if (isT8H) {
+        const uint32_t maxW = std::min(key.width, target->width);
+        const uint32_t maxH = std::min(key.height, target->height);
+        region.x1 = std::min(region.x1, maxW);
+        region.y1 = std::min(region.y1, maxH);
+        if (region.empty()) {
+            handled = true;
+            return true;
+        }
+        texelPages.reset();
+        gsMarkPages(texelPages, key.tbp0, key.tbw, key.psm,
+                    region.width(), region.height(), region.x0, region.y0);
+        if (m_targets.nativeOwner(texelPages, true) != target)
+            return true;
+    }
 
     // The palette is still read on the CPU; only the texels come from the
     // target, so only their cells of it need be current (its other queued
@@ -1121,15 +1157,18 @@ bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsR
         }
         entry.texture = texture;
         entry.renderable = true;
-        region = {0u, 0u, key.width, key.height};
+        region = isT8H ? GsRegion{0u, 0u, std::min(key.width, target->width), std::min(key.height, target->height)}
+                       : GsRegion{0u, 0u, key.width, key.height};
     } else {
         beforeRewrite(entry.texture);
     }
 
     const SDL_Rect rect{int(region.x0), int(region.y0), int(region.width()), int(region.height())};
-    const std::array<uint32_t, 4> pages{key.tbp0 >> 5u, std::max<uint32_t>(key.tbw >> 1u, 1u),
-                                        target->base >> 5u,
-                                        target->bufferWidth | (std::max(target->scale, 1u) << 16u)};
+    const std::array<uint32_t, 4> pages{
+        (key.tbp0 >> 5u) | (isT8H ? (1u << 16u) : 0u),
+        isT8H ? std::max<uint32_t>(key.tbw, 1u) : std::max<uint32_t>(key.tbw >> 1u, 1u),
+        target->base >> 5u,
+        target->bufferWidth | (std::max(target->scale, 1u) << 16u)};
     if (!m_device.expandIndexed8(target->texture, m_clutRgba.data(), entry.texture, key.width,
                                  key.height, rect, pages, error))
         return false;
@@ -1201,7 +1240,7 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
         return true;
 
     bool expanded = false;
-    if (!expandFromTarget(key, entry, region, expanded, error))
+    if (!expandFromTarget(key, entry, region, expanded, error, sampled))
         return false;
     if (expanded) {
         entry.identity.texels = 0u;
@@ -1282,7 +1321,7 @@ bool GsTextureCache::build(const GsTextureKey &key, Entry &entry, std::string &e
         ++m_stats.renderTargetSources;
 
     bool expanded = false;
-    if (!expandFromTarget(key, entry, {0u, 0u, key.width, key.height}, expanded, error))
+    if (!expandFromTarget(key, entry, {0u, 0u, key.width, key.height}, expanded, error, sampled))
         return false;
     if (expanded) {
         entry.identity = {};

@@ -377,6 +377,76 @@ namespace
     }
 }
 
+std::atomic<uint64_t> g_perfEeActiveNanos{0u};
+std::atomic<uint64_t> g_perfVu1Nanos{0u};
+std::atomic<uint64_t> g_perfIopNanos{0u};
+std::atomic<uint64_t> g_perfGsUploadNanos{0u};
+std::atomic<uint64_t> g_perfGsRasterNanos{0u};
+std::atomic<uint64_t> g_perfGsReadbackNanos{0u};
+std::atomic<uint64_t> g_perfGsPresentNanos{0u};
+std::atomic<uint64_t> g_perfHostFrames{0u};
+std::atomic<uint64_t> g_perfHostFrameNanos{0u};
+std::atomic<bool> g_gsCustomBackendInstalled{false};
+std::string g_gsActiveBackendName;
+std::string g_gsFallbackReason;
+
+static void maybeDumpPerfFrame(const std::vector<uint8_t> &rgba, uint32_t width, uint32_t height)
+{
+    static const std::vector<int> s_dumpSecs = []()
+    {
+        std::vector<int> out;
+        const char *env = std::getenv("LTBIA_DUMP_FRAMES");
+        if (!env || !*env)
+            return out;
+        const char *p = env;
+        while (*p)
+        {
+            while (*p == ',' || *p == ' ')
+                ++p;
+            if (!*p)
+                break;
+            char *end = nullptr;
+            long val = std::strtol(p, &end, 10);
+            if (end == p)
+                break;
+            if (val > 0)
+                out.push_back(static_cast<int>(val));
+            p = end;
+        }
+        return out;
+    }();
+    if (s_dumpSecs.empty() || rgba.empty() || width == 0u || height == 0u)
+        return;
+    static const auto s_t0 = std::chrono::steady_clock::now();
+    static size_t s_nextIdx = 0u;
+    if (s_nextIdx >= s_dumpSecs.size())
+        return;
+    const int sec = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
+                                         std::chrono::steady_clock::now() - s_t0)
+                                         .count());
+    if (sec < s_dumpSecs[s_nextIdx])
+        return;
+    const int tag = s_dumpSecs[s_nextIdx++];
+    char path[128];
+    std::snprintf(path, sizeof(path), "logs/frame_perf_%ds.ppm", tag);
+    if (FILE *fp = std::fopen(path, "wb"))
+    {
+        std::fprintf(fp, "P6\n%u %u\n255\n", width, height);
+        const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+        std::vector<uint8_t> rgb;
+        rgb.reserve(pixels * 3u);
+        for (size_t i = 0; i < pixels && (i * 4u + 2u) < rgba.size(); ++i)
+        {
+            rgb.push_back(rgba[i * 4u + 0u]);
+            rgb.push_back(rgba[i * 4u + 1u]);
+            rgb.push_back(rgba[i * 4u + 2u]);
+        }
+        std::fwrite(rgb.data(), 1u, rgb.size(), fp);
+        std::fclose(fp);
+        std::cerr << "[dump] wrote " << path << " (" << width << "x" << height << ")" << std::endl;
+    }
+}
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -551,6 +621,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     }
 
     UpdateTexture(tex, s_uploadBuffer.data());
+    maybeDumpPerfFrame(s_scratch, width, height);
     outWidth = width;
     outHeight = height;
     s_hasUploadedFrame = true;
@@ -2563,7 +2634,8 @@ void PS2Runtime::run()
     std::atomic<bool> gameThreadFinished{false};
 
     // Rasterize on a GS thread so the EE keeps running while primitives are drawn; PS2X_GS_ASYNC=0 keeps
-    // drawing on the game thread.
+    // drawing on the game thread. Preserve any custom GPU raster backend installed before run().
+    if (!g_gsCustomBackendInstalled.load(std::memory_order_acquire))
     {
         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
         if (!asyncSetting || asyncSetting[0] != '0')
@@ -2572,6 +2644,10 @@ void PS2Runtime::run()
             backend->SetAsync(true);
             backend->SetDisplayRegisters(&m_memory.gs());
             m_gs.setRasterBackend(std::move(backend));
+        }
+        if (g_gsActiveBackendName.empty())
+        {
+            g_gsActiveBackendName = "gs_cpu_backend";
         }
     }
 
@@ -2597,8 +2673,55 @@ void PS2Runtime::run()
         gameThreadFinished.store(true, std::memory_order_release); });
 
     uint64_t tick = 0;
+    const auto runStartTime = std::chrono::steady_clock::now();
+    auto lastFrameTime = runStartTime;
+    struct PadScriptEntry
+    {
+        double startSec = 0.0;
+        double endSec = 0.0;
+        uint16_t mask = 0u;
+    };
+    const std::vector<PadScriptEntry> padScript = []()
+    {
+        std::vector<PadScriptEntry> out;
+        const char *env = std::getenv("LTBIA_PAD_SCRIPT");
+        if (!env || !*env)
+            return out;
+        std::string s(env);
+        size_t pos = 0;
+        while (pos < s.size())
+        {
+            size_t next = s.find(',', pos);
+            std::string tok = s.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+            pos = (next == std::string::npos) ? s.size() : next + 1;
+            size_t dash = tok.find('-');
+            size_t colon = tok.find(':');
+            if (dash == std::string::npos || colon == std::string::npos || dash > colon)
+                continue;
+            PadScriptEntry e;
+            e.startSec = std::atof(tok.substr(0, dash).c_str());
+            e.endSec = std::atof(tok.substr(dash + 1, colon - dash - 1).c_str());
+            std::string btn = tok.substr(colon + 1);
+            if (btn == "CROSS" || btn == "X") e.mask = 0x4000u;
+            else if (btn == "CIRCLE" || btn == "O") e.mask = 0x2000u;
+            else if (btn == "START") e.mask = 0x0008u;
+            else if (btn == "UP") e.mask = 0x0010u;
+            else if (btn == "DOWN") e.mask = 0x0040u;
+            else if (btn == "LEFT") e.mask = 0x0080u;
+            else if (btn == "RIGHT") e.mask = 0x0020u;
+            if (e.mask != 0u)
+                out.push_back(e);
+        }
+        return out;
+    }();
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
+        const auto frameNow = std::chrono::steady_clock::now();
+        const uint64_t frameDtNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(frameNow - lastFrameTime).count());
+        lastFrameTime = frameNow;
+        g_perfHostFrames.fetch_add(1u, std::memory_order_relaxed);
+        g_perfHostFrameNanos.fetch_add(frameDtNs, std::memory_order_relaxed);
         PS2_IF_AGRESSIVE_LOGS({
             tick++;
             if ((tick % 120) == 0)
@@ -2719,6 +2842,15 @@ void PS2Runtime::run()
                 ly = toAxisByte(GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y));
                 rx = toAxisByte(GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X));
                 ry = toAxisByte(GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y));
+            }
+            if (!padScript.empty())
+            {
+                const double elapsed = std::chrono::duration<double>(frameNow - runStartTime).count();
+                for (const auto &entry : padScript)
+                {
+                    if (elapsed >= entry.startSec && elapsed <= entry.endSec)
+                        pressBtn(entry.mask);
+                }
             }
             m_iopSubsystem->setPadInputState(btns, rx, ry, lx, ly);
         }

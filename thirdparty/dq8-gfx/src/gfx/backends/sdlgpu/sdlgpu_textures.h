@@ -252,7 +252,7 @@ private:
     // built on the GPU from that target rather than read back; `handled`
     // stays false when the texture is not one of those.
     bool expandFromTarget(const GsTextureKey &key, Entry &entry, GsRegion region, bool &handled,
-                          std::string &error);
+                          std::string &error, const GsRegion *sampled = nullptr);
     // Fills m_clutRgba with the texture's palette as final RGBA.
     void buildPalette(const GsTextureKey &key);
     void checkAgainstCpu(const GsTextureKey &key, Entry &entry, const GsRegion &region);

@@ -4,6 +4,10 @@
 - **Bring Your Own Game (BYOG)**: Never commit, bundle, or embed copyrighted game assets (`*.iso`, `*.chd`, `SLES_517.94`, `assets/`, `dumps/`).
 - Target: *Looney Tunes: Back in Action* (PS2 EU, `SLES-51794`, Boot-ELF: `SLES_517.94`).
 
+## Direct Main-Repo Ownership (No PS2Recomp Patches)
+- **Never create or maintain patch files** (e.g. under `patches/`) for `external/PS2Recomp`.
+- `external/PS2Recomp` is directly vendored and tracked in the main repository: apply all changes directly to the tracked source files in the main repo and verify that no existing customizations are lost.
+
 ## Token & Context Hygiene (Highest Priority)
 1. **Never fully read** files in `generated/`, `build/`, `external/`, `assets/`, `dumps/`, or `*.iso` / `*.chd`.
    - If `external/` must be inspected, use targeted grep (`rg -n` / `Select-String`) or small line ranges only.

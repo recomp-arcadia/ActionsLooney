@@ -157,10 +157,13 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     publishSnapshot();
 }
 
+extern std::atomic<uint64_t> g_perfEeActiveNanos;
+
 void EeScheduler::run()
 {
     assertExecutor();
     m_running.store(true, std::memory_order_release);
+    auto activeStart = std::chrono::steady_clock::now();
 
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
@@ -175,10 +178,15 @@ void EeScheduler::run()
             GuestThread *next = selectReady();
             if (!next && m_pendingInvocations.empty())
             {
+                const auto idleBegin = std::chrono::steady_clock::now();
+                g_perfEeActiveNanos.fetch_add(
+                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(idleBegin - activeStart).count()),
+                    std::memory_order_relaxed);
                 copyMainContextToRuntime();
                 publishIdleDebugContext();
                 publishSnapshot();
                 waitForEvent();
+                activeStart = std::chrono::steady_clock::now();
                 continue;
             }
             if (next)

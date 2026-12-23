@@ -12,10 +12,20 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <limits>
 #include <utility>
+
+extern std::atomic<uint64_t> g_perfIopNanos;
+
+namespace
+{
+    thread_local uint32_t t_iopCallDepth = 0u;
+    thread_local std::chrono::steady_clock::time_point t_iopCallStart;
+}
 
 #if !defined(_WIN32)
 #include <sys/types.h>
@@ -36,6 +46,10 @@ PS2IopHostAdapter::CallScope::CallScope(PS2IopHostAdapter &owner, R5900Context *
     owner.m_activeContext = context;
     owner.m_activeRdram = rdram;
     owner.m_activeToken = m_token;
+    if (t_iopCallDepth++ == 0u)
+    {
+        t_iopCallStart = std::chrono::steady_clock::now();
+    }
 }
 
 PS2IopHostAdapter::CallScope::~CallScope()
@@ -72,6 +86,14 @@ void PS2IopHostAdapter::CallScope::release()
 {
     if (m_owner)
     {
+        if (t_iopCallDepth > 0u && --t_iopCallDepth == 0u)
+        {
+            g_perfIopNanos.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - t_iopCallStart)
+                                          .count()),
+                std::memory_order_relaxed);
+        }
         m_owner->m_activeContext = m_previousContext;
         m_owner->m_activeRdram = m_previousRdram;
         m_owner->m_activeToken = m_previousToken;

@@ -41,6 +41,10 @@ extern std::atomic<uint64_t> g_gsFrontendPacketNanos;
 extern std::atomic<uint64_t> g_gsFrontendPacketCount;
 extern std::atomic<uint64_t> g_gsUploadNativeNanos;
 extern std::atomic<uint64_t> g_gsUploadNativeCount;
+extern std::atomic<uint64_t> g_perfGsUploadNanos;
+extern std::atomic<uint64_t> g_perfGsRasterNanos;
+extern std::atomic<uint64_t> g_perfGsReadbackNanos;
+extern std::atomic<uint64_t> g_perfGsPresentNanos;
 }
 
 // The movie and EE counters live in ps2xRuntime's MPEG stub and EE scheduler.
@@ -141,17 +145,25 @@ uint32_t depthMaximumForPsm(uint32_t psm) {
 // FBMSK masks individual bits; a host colour write mask is per channel. A
 // channel is dropped only when every one of its bits is masked, and a partial
 // mask is counted so a scene that depends on one is visible in the stats.
-uint8_t colorWriteMaskFromFbmsk(uint32_t fbmsk, bool &partial) {
+uint8_t colorWriteMaskFromFbmsk(uint32_t fbmsk, uint32_t psm, bool &partial) {
     uint8_t mask = 0u;
     partial = false;
     const uint32_t channels[4] = {fbmsk & 0xffu, (fbmsk >> 8u) & 0xffu,
                                   (fbmsk >> 16u) & 0xffu, (fbmsk >> 24u) & 0xffu};
+    const bool ct16 = (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S);
+    const uint32_t fullMask[4] = {
+        ct16 ? 0xf8u : 0xffu,
+        ct16 ? 0xf8u : 0xffu,
+        ct16 ? 0xf8u : 0xffu,
+        ct16 ? 0x80u : 0xffu,
+    };
     const uint8_t flags[4] = {SDL_GPU_COLORCOMPONENT_R, SDL_GPU_COLORCOMPONENT_G,
                               SDL_GPU_COLORCOMPONENT_B, SDL_GPU_COLORCOMPONENT_A};
     for (int i = 0; i < 4; ++i) {
-        if (channels[i] == 0xffu)
+        const uint32_t effective = channels[i] & fullMask[i];
+        if (effective == fullMask[i])
             continue;
-        if (channels[i] != 0u)
+        if (effective != 0u)
             partial = true;
         mask |= flags[i];
     }
@@ -296,18 +308,39 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
     const auto &state = batch.state;
     if (!coverage && state.textureWidth <= surface.width && state.textureHeight <= surface.height)
         return true;
-    if (!state.prim.fst)
+    if (batch.vertexCount == 0u)
         return false;
     const auto clamp = gsDecodeClamp(state.context.clamp);
-    if (clamp.wrapU > kWrapClamp || clamp.wrapV > kWrapClamp)
+    if (clamp.wrapU == kWrapRegionRepeat || clamp.wrapV == kWrapRegionRepeat)
         return false;
-    double minU = batch.vertices[0].u / 16.0, maxU = minU;
-    double minV = batch.vertices[0].v / 16.0, maxV = minV;
+    const double texW = std::max<uint16_t>(state.textureWidth, 1u);
+    const double texH = std::max<uint16_t>(state.textureHeight, 1u);
+    auto vertexUV = [&](const GSVertex &v, double &outU, double &outV) -> bool {
+        if (state.prim.fst) {
+            outU = v.u / 16.0;
+            outV = v.v / 16.0;
+            return std::isfinite(outU) && std::isfinite(outV);
+        }
+        const double q = static_cast<double>(v.q);
+        if (!std::isfinite(q) || std::abs(q) < 1e-6)
+            return false;
+        outU = (static_cast<double>(v.s) / q) * texW;
+        outV = (static_cast<double>(v.t) / q) * texH;
+        return std::isfinite(outU) && std::isfinite(outV);
+    };
+    double minU = 0.0, maxU = 0.0, minV = 0.0, maxV = 0.0;
+    if (!vertexUV(batch.vertices[0], minU, minV))
+        return false;
+    maxU = minU;
+    maxV = minV;
     for (uint8_t i = 1u; i < batch.vertexCount; ++i) {
-        minU = std::min(minU, batch.vertices[i].u / 16.0);
-        maxU = std::max(maxU, batch.vertices[i].u / 16.0);
-        minV = std::min(minV, batch.vertices[i].v / 16.0);
-        maxV = std::max(maxV, batch.vertices[i].v / 16.0);
+        double u = 0.0, v = 0.0;
+        if (!vertexUV(batch.vertices[i], u, v))
+            return false;
+        minU = std::min(minU, u);
+        maxU = std::max(maxU, u);
+        minV = std::min(minV, v);
+        maxV = std::max(maxV, v);
     }
     // How the fragment shader samples at a scale above 1: a draw on the
     // native grid samples each GS pixel at its own position, as the GS does;
@@ -348,14 +381,20 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
             return true;
         };
         const auto &c = state.context;
+        double au = 0.0, av = 0.0, bu = 0.0, bv = 0.0;
+        if (!vertexUV(a, au, av) || !vertexUV(b, bu, bv))
+            return false;
         if (!range(a.x - c.xyoffset.ofx / 16.0, b.x - c.xyoffset.ofx / 16.0,
-                   a.u / 16.0, b.u / 16.0, c.scissor.x0, c.scissor.x1, minU, maxU, nativeMinU, nativeMaxU) ||
+                   au, bu, c.scissor.x0, c.scissor.x1, minU, maxU, nativeMinU, nativeMaxU) ||
             !range(a.y - c.xyoffset.ofy / 16.0, b.y - c.xyoffset.ofy / 16.0,
-                   a.v / 16.0, b.v / 16.0, c.scissor.y0, c.scissor.y1, minV, maxV, nativeMinV, nativeMaxV))
+                   av, bv, c.scissor.y0, c.scissor.y1, minV, maxV, nativeMinV, nativeMaxV))
             return false;
     }
     auto fits = [&](double lo, double hi, double nativeLo, double nativeHi, uint32_t size,
-                    uint32_t extent, GsWrapMode mode, uint32_t &first, uint32_t &end) {
+                    uint32_t extent, GsWrapMode mode, uint32_t regMin, uint32_t regMax,
+                    uint32_t &first, uint32_t &end) {
+        const double rawLo = lo;
+        const double rawHi = hi;
         if (physicalTaps) {
             // The two physical texels about position * scale - 0.5, as GS
             // texels. A 1:1 copy lands exactly on a texel, leaving the next
@@ -373,12 +412,23 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
         } else if (state.linearFilter) {
             lo = std::floor(lo - 0.5);
             hi = std::ceil(hi - 0.5);
+            // A draw whose coordinates stay inside [0, extent] (e.g. a 640x448
+            // render target inside a 1024x512 power-of-two TEX0 with default
+            // REPEAT) only crosses 0 or extent by the half-texel bilinear tap;
+            // keep it bound to the live GPU target instead of resolving to CPU.
+            if (rawLo >= 0.0 && lo < 0.0)
+                lo = 0.0;
+            if (rawHi <= double(extent) && hi >= double(extent))
+                hi = double(extent) - 1.0;
         } else {
             // The shader's point-sample bias.
             lo = std::floor(lo);
             hi = std::floor(hi + 1.0 / 256.0);
         }
-        if (mode == kWrapClamp) {
+        if (mode == kWrapRegionClamp) {
+            lo = std::clamp(lo, double(regMin), double(regMax));
+            hi = std::clamp(hi, double(regMin), double(regMax));
+        } else if (mode == kWrapClamp) {
             lo = std::clamp(lo, 0.0, double(size - 1u));
             hi = std::clamp(hi, 0.0, double(size - 1u));
         } else {
@@ -397,9 +447,9 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
     };
     GsRegion taps;
     const bool fitsU = fits(minU, maxU, nativeMinU, nativeMaxU, std::max<uint16_t>(state.textureWidth, 1u),
-                           surface.width, clamp.wrapU, taps.x0, taps.x1);
+                           surface.width, clamp.wrapU, clamp.minU, clamp.maxU, taps.x0, taps.x1);
     const bool fitsV = fits(minV, maxV, nativeMinV, nativeMaxV, std::max<uint16_t>(state.textureHeight, 1u),
-                           surface.height, clamp.wrapV, taps.y0, taps.y1);
+                           surface.height, clamp.wrapV, clamp.minV, clamp.maxV, taps.y0, taps.y1);
     if (coverage) *coverage = taps;
     return fitsU && fitsV;
 }
@@ -560,28 +610,67 @@ GsRegion sampledTexels(const GSPrimitiveBatch &batch, const GsSurface &surface) 
 bool sampledTexelRect(const GSPrimitiveBatch &batch, GsRegion &rect) {
     const auto &state = batch.state;
     const auto &context = state.context;
-    if (!state.prim.fst || batch.vertexCount == 0u)
+    if (batch.vertexCount == 0u)
         return false;
     const auto clamp = gsDecodeClamp(context.clamp);
-    if (clamp.wrapU >= kWrapRegionClamp || clamp.wrapV >= kWrapRegionClamp)
+    if (clamp.wrapU == kWrapRegionRepeat || clamp.wrapV == kWrapRegionRepeat)
         return false;
-    double minU = batch.vertices[0].u / 16.0, maxU = minU;
-    double minV = batch.vertices[0].v / 16.0, maxV = minV;
-    for (uint8_t i = 1u; i < batch.vertexCount; ++i) {
-        minU = std::min(minU, batch.vertices[i].u / 16.0);
-        maxU = std::max(maxU, batch.vertices[i].u / 16.0);
-        minV = std::min(minV, batch.vertices[i].v / 16.0);
-        maxV = std::max(maxV, batch.vertices[i].v / 16.0);
+    const double width = state.textureWidth, height = state.textureHeight;
+    if (width <= 0.0 || height <= 0.0)
+        return false;
+
+    double minU = 0.0, maxU = 0.0, minV = 0.0, maxV = 0.0;
+    if (state.prim.fst) {
+        minU = maxU = batch.vertices[0].u / 16.0;
+        minV = maxV = batch.vertices[0].v / 16.0;
+        for (uint8_t i = 1u; i < batch.vertexCount; ++i) {
+            minU = std::min(minU, batch.vertices[i].u / 16.0);
+            maxU = std::max(maxU, batch.vertices[i].u / 16.0);
+            minV = std::min(minV, batch.vertices[i].v / 16.0);
+            maxV = std::max(maxV, batch.vertices[i].v / 16.0);
+        }
+    } else {
+        for (uint8_t i = 0u; i < batch.vertexCount; ++i) {
+            const double q = static_cast<double>(batch.vertices[i].q);
+            if (!std::isfinite(q) || std::abs(q) < 1e-6)
+                return false;
+            const double u = (static_cast<double>(batch.vertices[i].s) / q) * width;
+            const double v = (static_cast<double>(batch.vertices[i].t) / q) * height;
+            if (i == 0u) {
+                minU = maxU = u;
+                minV = maxV = v;
+            } else {
+                minU = std::min(minU, u);
+                maxU = std::max(maxU, u);
+                minV = std::min(minV, v);
+                maxV = std::max(maxV, v);
+            }
+        }
     }
     for (double value : {minU, maxU, minV, maxV})
         if (!std::isfinite(value))
             return false;
-    const double width = state.textureWidth, height = state.textureHeight;
-    // Bilinear reaches half a texel further out.
-    minU -= 0.5; maxU += 0.5; minV -= 0.5; maxV += 0.5;
-    if ((clamp.wrapU == kWrapRepeat && (minU < 0.0 || maxU > width)) ||
-        (clamp.wrapV == kWrapRepeat && (minV < 0.0 || maxV > height)))
+
+    // Bilinear reaches half a texel further out; nearest stays within [min, max].
+    // For GS_PRIM_SPRITE, the far edge (x1, y1) is exclusive, so keeping the
+    // sampled rect within [minU, maxU] x [minV, maxV] prevents a 0.5-texel
+    // overshoot past e.g. y=448 (page 0x8c) from falsely aliasing an adjacent
+    // render target on every strip of a screen blit.
+    const double pad = (state.linearFilter && state.prim.type != GS_PRIM_SPRITE) ? 0.5 : 0.0;
+    minU -= pad; maxU += pad; minV -= pad; maxV += pad;
+
+    if (clamp.wrapU == kWrapRegionClamp) {
+        minU = std::clamp(minU, static_cast<double>(clamp.minU), static_cast<double>(clamp.maxU));
+        maxU = std::clamp(maxU, static_cast<double>(clamp.minU), static_cast<double>(clamp.maxU) + 1.0);
+    } else if (clamp.wrapU == kWrapRepeat && (minU < 0.0 || maxU > width)) {
         return false;
+    }
+    if (clamp.wrapV == kWrapRegionClamp) {
+        minV = std::clamp(minV, static_cast<double>(clamp.minV), static_cast<double>(clamp.maxV));
+        maxV = std::clamp(maxV, static_cast<double>(clamp.minV), static_cast<double>(clamp.maxV) + 1.0);
+    } else if (clamp.wrapV == kWrapRepeat && (minV < 0.0 || maxV > height)) {
+        return false;
+    }
     const auto bound = [](double value, double limit) {
         return static_cast<uint32_t>(std::clamp(value, 0.0, limit));
     };
@@ -2812,8 +2901,10 @@ struct SdlGpuBackend::Impl {
         if (blend.enabled && alpha.c == kBlendAlphaSource && (context.alpha & 0xffu) == 0x88u && state.prim.tme &&
             context.tex0.tcc && context.tex0.psm != GS_PSM_CT24 && nativeMesh == nullptr)
             overOne = true;
+        bool partialMask = false;
+        uint8_t writeMask = colorWriteMaskFromFbmsk(context.frame.fbmsk, color->psm, partialMask);
         const bool destinationRead = !framebufferFetch && device.destinationCopy() &&
-            (test.destinationAlphaTestEnabled || (blend.enabled && alpha.c == kBlendAlphaDest) || overOne);
+            (test.destinationAlphaTestEnabled || (blend.enabled && alpha.c == kBlendAlphaDest) || overOne || partialMask);
         if (!framebufferFetch && !destinationRead && blend.enabled && !blend.exact)
             ++stats.inexactBlends;
         if (!framebufferFetch && !destinationRead && state.colclamp == 0u)
@@ -2823,8 +2914,6 @@ struct SdlGpuBackend::Impl {
         if (test.alphaTestEnabled && test.alphaFail != kAfailKeep)
             ++stats.alphaFailModes;
 
-        bool partialMask = false;
-        uint8_t writeMask = colorWriteMaskFromFbmsk(context.frame.fbmsk, partialMask);
         if (!framebufferFetch && !destinationRead && partialMask)
             ++stats.partialChannelMasks;
 
@@ -5476,7 +5565,23 @@ void SdlGpuBackend::Reset() {
         m_impl->targets->reset();
 }
 
+namespace {
+struct SdlPerfScope {
+    std::atomic<uint64_t> &target;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    explicit SdlPerfScope(std::atomic<uint64_t> &t) : target(t) {}
+    ~SdlPerfScope() {
+        target.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - start)
+                                      .count()),
+            std::memory_order_relaxed);
+    }
+};
+}
+
 void SdlGpuBackend::Submit(const GSPrimitiveBatch &batch) {
+    SdlPerfScope perfScope(::g_perfGsRasterNanos);
     std::lock_guard lock(m_impl->mutex);
     Impl::ScopedTimer timer(m_impl->backendNanos);
     m_impl->submit(batch);
@@ -5496,6 +5601,7 @@ void SdlGpuBackend::SubmitMany(const GSPrimitiveBatch *const *batches, size_t co
 }
 
 void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
+    SdlPerfScope perfScope(g_perfGsUploadNanos);
     std::lock_guard lock(m_impl->mutex);
     m_impl->last.valid = false;
     if (!m_impl->transfer)
@@ -5579,6 +5685,7 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
 }
 
 void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
+    SdlPerfScope perfScope(g_perfGsUploadNanos);
     std::lock_guard lock(m_impl->mutex);
     m_impl->last.valid = false;
     Impl::ScopedTimer timer(m_impl->backendNanos);
@@ -5688,7 +5795,15 @@ void SdlGpuBackend::Sync(GSSyncReason reason) {
 }
 
 PresentationFrame SdlGpuBackend::Present(const GSPresentationRequest &request) {
-    return DisplayPreparedPresentation(PreparePresentation(request));
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t rbBefore = g_perfGsReadbackNanos.load(std::memory_order_relaxed);
+    PresentationFrame frame = DisplayPreparedPresentation(PreparePresentation(request));
+    const uint64_t totalNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    const uint64_t rbDelta = g_perfGsReadbackNanos.load(std::memory_order_relaxed) - rbBefore;
+    if (totalNs > rbDelta)
+        g_perfGsPresentNanos.fetch_add(totalNs - rbDelta, std::memory_order_relaxed);
+    return frame;
 }
 
 GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequest &request) {
@@ -5816,6 +5931,7 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
     }
     PresentationFrame frame = prepared->frame;
     if (prepared->download) {
+        SdlPerfScope rbScope(g_perfGsReadbackNanos);
         std::string error;
         const auto download = [&] {
             return m_impl->device.downloadTexture(slot.texture, slot.width, slot.height, frame.pixels, error);
