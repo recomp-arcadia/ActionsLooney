@@ -1,0 +1,1629 @@
+diff --git a/ps2xRuntime/include/ps2_stubs.h b/ps2xRuntime/include/ps2_stubs.h
+index 4492ce1..a5c7186 100644
+--- a/ps2xRuntime/include/ps2_stubs.h
++++ b/ps2xRuntime/include/ps2_stubs.h
+@@ -15,4 +15,8 @@ namespace ps2_stubs
+ #undef PS2_DECLARE_STUB
+ 
+     void resetSifState();
++    void notifyMpegCdStreamStart(PS2Runtime *runtime);
++    void notifyMpegCdStreamEof(PS2Runtime *runtime);
++    bool mpegNeedsMoreInput(uint32_t mpegAddr);
++    void sceMpegCreatePreserveDecoder(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+ }
+diff --git a/ps2xRuntime/include/runtime/ps2_ipu.h b/ps2xRuntime/include/runtime/ps2_ipu.h
+index bfa385c..f5bacf6 100644
+--- a/ps2xRuntime/include/runtime/ps2_ipu.h
++++ b/ps2xRuntime/include/runtime/ps2_ipu.h
+@@ -4,7 +4,6 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+-#include <deque>
+ #include <functional>
+ #include <vector>
+ 
+@@ -42,7 +41,7 @@ public:
+     void feedDmaInput(const uint8_t *data, size_t size);
+     size_t takeOutput(uint8_t *destination, size_t maxBytes);
+     // Decoded data becomes visible after a hardware-like latency; games re-arm fromIPU expecting the IPU to lag.
+-    size_t outputBytes() const noexcept { return std::min(m_output.size(), m_releasedBytes); }
++    size_t outputBytes() const noexcept { return std::min(m_output.size() - m_outputCursor, m_releasedBytes); }
+     void advance(uint64_t eeCycles);
+     // Latency before output becomes visible: games re-arm fromIPU right after starting a command and
+     // expect no data yet. Keep it short; movie players busy-wait on the drain.
+@@ -51,7 +50,7 @@ public:
+     // A command is only finished once its output fits in the 8-quadword OUT FIFO; until fromIPU drains
+     // the rest it stays BUSY, which is what callers wait on before using the decoded data.
+     static constexpr size_t kOutputFifoBytes = 8u * 16u;
+-    bool busy() const noexcept { return m_busy || m_output.size() > kOutputFifoBytes; }
++    bool busy() const noexcept { return m_busy || (m_output.size() - m_outputCursor) > kOutputFifoBytes; }
+ 
+ private:
+     struct Snapshot
+@@ -111,7 +110,8 @@ private:
+     InputSource m_inputSource;
+     std::vector<uint8_t> m_dmaInput;
+     size_t m_dmaCursor = 0;
+-    std::deque<uint8_t> m_output;
++    std::vector<uint8_t> m_output;
++    size_t m_outputCursor = 0;
+     size_t m_releasedBytes = 0;
+     uint64_t m_releaseCycles = 0;
+ 
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+index 09f3d9c..537d5cd 100644
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -333,6 +333,8 @@ public:
+     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
+     using Vu1MscntCallback = std::function<void(uint32_t top, uint32_t itop)>;
+     void setVu1MscntCallback(Vu1MscntCallback cb) { m_vu1MscntCallback = std::move(cb); }
++    using Vif1IrqCallback = std::function<void()>;
++    void setVif1IrqCallback(Vif1IrqCallback cb) { m_vif1IrqCallback = std::move(cb); }
+ 
+     uint8_t *getVU1Code() { return m_vu1Code; }
+     const uint8_t *getVU1Code() const { return m_vu1Code; }
+@@ -355,7 +357,10 @@ public:
+     void processVIF0Data(const uint8_t *data, uint32_t sizeBytes);
+     void processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
+     void processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
++    void setVif1InInterrupt(bool inInterrupt) noexcept { m_vif1InInterrupt = inInterrupt; }
++    void resumePendingVif1();
+     void processPendingTransfers();
++    bool hasCompletedDmacCauses() const noexcept { return m_hasCompletedDmacCauses.load(std::memory_order_acquire); }
+     std::vector<uint32_t> consumeCompletedDmacCauses();
+ 
+     int pollDmaRegisters();
+@@ -413,6 +418,11 @@ public:
+     GifArbiter *m_gifArbiter = nullptr;
+     Vu1MscalCallback m_vu1MscalCallback;
+     Vu1MscntCallback m_vu1MscntCallback;
++    Vif1IrqCallback m_vif1IrqCallback;
++    bool m_vif1Stalled = false;
++    bool m_vif1InInterrupt = false;
++    bool m_vif1ResumePending = false;
++    std::vector<uint8_t> m_vif1StalledData;
+ 
+     uint8_t *m_vu0Code = nullptr;
+     uint8_t *m_vu0Data = nullptr;
+@@ -435,6 +445,7 @@ public:
+     std::vector<PendingTransfer> m_pendingVif1Transfers;
+     std::mutex m_completedDmacMutex;
+     std::vector<uint32_t> m_completedDmacCauses;
++    std::atomic<bool> m_hasCompletedDmacCauses{false};
+ 
+     struct CodeRegion
+     {
+@@ -476,6 +487,7 @@ public:
+     uint32_t m_stalledDrainChannel = 0u;
+     Ps2Ipu m_ipu;
+     bool m_toIpuLastTag = false;
++    bool m_fromIpuActive = false;
+     void queueCompletedDmacCause(uint32_t cause);
+ };
+ 
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+index 44eaef4..c4a1cf5 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -542,6 +542,9 @@ namespace ps2_stubs
+             uint32_t isEndTraceCount = 0u;
+             std::unordered_map<uint32_t, std::vector<MpegRegisteredCallback>> callbacksByMpeg;
+             std::unordered_map<uint32_t, MpegPlaybackState> playbackByMpeg;
++            // sceMpegCreate's 0x600-byte block from the runtime heap, per
++            // decoder address (Rogue Galaxy patch 0046): reused across movies.
++            std::unordered_map<uint32_t, uint32_t> workAreaByMpeg;
+         };
+ 
+         std::mutex g_mpeg_stub_mutex;
+@@ -1625,18 +1628,55 @@ namespace ps2_stubs
+                                      PS2Runtime *runtime,
+                                      const std::vector<MpegStreamCallbackEvent> &events)
+         {
+-            if (events.empty())
++            if (events.empty() || !rdram || !ctx || !runtime)
+             {
+                 return;
+             }
+ 
++            std::vector<GuestInvocation> invocations;
+             for (const MpegStreamCallbackEvent &event : events)
+             {
+                 for (const MpegRegisteredCallback &callback : event.callbacks)
+                 {
+-                    dispatchGuestStreamCallback(rdram, ctx, runtime, event, callback);
++                    if (callback.func == 0u || !runtime->hasFunction(callback.func))
++                    {
++                        continue;
++                    }
++                    const uint32_t cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
++                    if (cbDataAddr == 0u)
++                    {
++                        continue;
++                    }
++                    if (!writeMpegCallbackData(rdram, cbDataAddr, event))
++                    {
++                        runtime->guestFree(cbDataAddr);
++                        continue;
++                    }
++
++                    R5900Context callbackCtx = *ctx;
++                    SET_GPR_U32(&callbackCtx, 4, event.mpegAddr);
++                    SET_GPR_U32(&callbackCtx, 5, cbDataAddr);
++                    SET_GPR_U32(&callbackCtx, 6, callback.data);
++                    SET_GPR_U32(&callbackCtx, 7, 0u);
++                    SET_GPR_U32(&callbackCtx, 29, 0u);
++                    SET_GPR_U32(&callbackCtx, 31, 0u);
++                    callbackCtx.pc = callback.func;
++
++                    GuestInvocation invocation{};
++                    invocation.kind = GuestInvocationKind::RpcCallback;
++                    invocation.context = callbackCtx;
++                    invocation.onComplete = [runtime, cbDataAddr](const R5900Context &, R5900Context &)
++                    {
++                        runtime->guestFree(cbDataAddr);
++                    };
++                    invocations.push_back(std::move(invocation));
+                 }
+             }
++
++            if (!invocations.empty())
++            {
++                runtime->eeScheduler().invokeCurrentSequence(std::move(invocations));
++            }
+         }
+ 
+         void dispatchStreamCallbacksUnlocked(uint8_t *rdram,
+@@ -1766,6 +1806,17 @@ namespace ps2_stubs
+     {
+         std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+         resetMpegStubStateUnlocked();
++        g_mpeg_stub_state.workAreaByMpeg.clear();
++    }
++
++    bool mpegNeedsMoreInput(uint32_t mpegAddr)
++    {
++        std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
++        const MpegPlaybackState &playback = getPlaybackState(mpegAddr);
++        return playback.decodedFrames.empty() &&
++               !g_mpeg_stub_state.currentCdStreamEofSeen &&
++               !playback.streamEnded &&
++               !playback.decoderFailed;
+     }
+ 
+     void enqueueMpegDecodedFrameForTesting(uint32_t mpegAddr)
+@@ -1949,23 +2000,8 @@ namespace ps2_stubs
+ 
+     void sceMpegClearRefBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)ctx;
++        (void)rdram;
+         (void)runtime;
+-        static const uint32_t kRefGlobalAddrs[] = {
+-            0x171800u, 0x17180Cu, 0x171818u, 0x171804u, 0x171810u, 0x17181Cu};
+-        for (uint32_t addr : kRefGlobalAddrs)
+-        {
+-            uint8_t *p = getMemPtr(rdram, addr);
+-            if (!p)
+-                continue;
+-            uint32_t ptr = *reinterpret_cast<uint32_t *>(p);
+-            if (ptr != 0u)
+-            {
+-                uint8_t *q = getMemPtr(rdram, ptr + 0x28u);
+-                if (q)
+-                    *reinterpret_cast<uint32_t *>(q) = 0u;
+-            }
+-        }
+         setReturnU32(ctx, 1u);
+     }
+ 
+@@ -1983,12 +2019,30 @@ namespace ps2_stubs
+         }
+     }
+ 
+-    void sceMpegCreate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    // Zeroes size bytes of guest memory from addr (Rogue Galaxy patch 0048).
++    static void mpegGuestZero(uint8_t *rdram, uint32_t addr, uint32_t size)
++    {
++        uint32_t offset = 0u;
++        bool scratch = false;
++        if (size == 0u || !ps2ResolveGuestPointer(addr, offset, scratch))
++            return;
++        if (!scratch && offset < 0x00100000u)
++            return;
++        const uint32_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
++        uint8_t *p = getMemPtr(rdram, addr);
++        if (!p || offset >= limit)
++            return;
++        std::memset(p, 0, std::min(size, limit - offset));
++    }
++
++    static void sceMpegCreateImpl(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool preservePlayback)
+     {
+         const uint32_t param_1 = getRegU32(ctx, 4); // a0
+         const uint32_t param_2 = getRegU32(ctx, 5); // a1
+         const uint32_t param_3 = getRegU32(ctx, 6); // a2
+ 
++        mpegGuestZero(rdram, param_2, param_3);
++
+         const uint32_t uVar3 = (param_2 + 3u) & 0xFFFFFFFCu;
+         const int32_t iVar2_signed = static_cast<int32_t>(param_3) - static_cast<int32_t>(uVar3 - param_2);
+ 
+@@ -2000,7 +2054,11 @@ namespace ps2_stubs
+ 
+         {
+             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+-            getPlaybackState(param_1) = makeFreshPlaybackState();
++            g_mpeg_stub_state.callbacksByMpeg.erase(param_1);
++            if (!preservePlayback || g_mpeg_stub_state.playbackByMpeg.find(param_1) == g_mpeg_stub_state.playbackByMpeg.end())
++            {
++                getPlaybackState(param_1) = makeFreshPlaybackState();
++            }
+         }
+ 
+         const uint32_t puVar4 = uVar3 + 0x108u;
+@@ -2014,7 +2072,27 @@ namespace ps2_stubs
+         mpegGuestWrite32(rdram, puVar4 + 0x8, a1_init);
+         mpegGuestWrite32(rdram, puVar4 + 0xC, a1_init);
+ 
+-        const uint32_t allocResult = runtime ? runtime->guestMalloc(0x600, 8u) : (uVar3 + 0x200u);
++        uint32_t allocResult = uVar3 + 0x200u;
++        if (runtime)
++        {
++            uint32_t workArea = 0u;
++            {
++                std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
++                const auto it = g_mpeg_stub_state.workAreaByMpeg.find(param_1);
++                if (it != g_mpeg_stub_state.workAreaByMpeg.end())
++                    workArea = it->second;
++            }
++            if (workArea == 0u)
++            {
++                workArea = runtime->guestMalloc(0x600, 8u);
++                if (workArea != 0u)
++                {
++                    std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
++                    g_mpeg_stub_state.workAreaByMpeg[param_1] = workArea;
++                }
++            }
++            allocResult = workArea;
++        }
+         mpegGuestWrite32(rdram, uVar3 + 0x44, allocResult);
+ 
+         // param_1[0..2] = 0; param_1[4..0xe] = 0xffffffff/0 as per decompilation
+@@ -2038,22 +2116,12 @@ namespace ps2_stubs
+         mpegGuestWrite64(rdram, uVar3 + 0x88, 0);
+ 
+         mpegGuestWrite64(rdram, uVar3 + 0xF0, 0xFFFFFFFFFFFFFFFFULL);
+-        mpegGuestWrite32(rdram, uVar3 + 0x1C, 0x1209F8u);
+-        mpegGuestWrite32(rdram, uVar3 + 0x24, 0x120A08u);
+         mpegGuestWrite32(rdram, uVar3 + 0xB0, 1u);
+         mpegGuestWrite32(rdram, uVar3 + 0x9C, 0xFFFFFFFFu);
+         mpegGuestWrite32(rdram, uVar3 + 0x80, 0xFFFFFFFFu);
+         mpegGuestWrite32(rdram, uVar3 + 0x94, 0xFFFFFFFFu);
+         mpegGuestWrite32(rdram, uVar3 + 0x98, 0xFFFFFFFFu);
+ 
+-        mpegGuestWrite32(rdram, 0x1717BCu, param_1);
+-
+-        static const uint32_t s_refValues[] = {
+-            0x171A50u, 0x171C58u, 0x171CC0u, 0x171D28u, 0x171D90u,
+-            0x171AB8u, 0x171B20u, 0x171B88u, 0x171BF0u};
+-        for (unsigned i = 0; i < 9u; ++i)
+-            mpegGuestWrite32(rdram, 0x171800u + i * 4u, s_refValues[i]);
+-
+         uint32_t setDynamicRet = a1_init;
+         if (uint8_t *p = getMemPtr(rdram, puVar4 + 8))
+             setDynamicRet = *reinterpret_cast<uint32_t *>(p);
+@@ -2062,6 +2130,16 @@ namespace ps2_stubs
+         setReturnU32(ctx, setDynamicRet);
+     }
+ 
++    void sceMpegCreate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        sceMpegCreateImpl(rdram, ctx, runtime, false);
++    }
++
++    void sceMpegCreatePreserveDecoder(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        sceMpegCreateImpl(rdram, ctx, runtime, true);
++    }
++
+     void sceMpegDelete(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         (void)rdram;
+@@ -2141,8 +2219,8 @@ namespace ps2_stubs
+             });
+         }
+ 
+-        dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, callbackEvents);
+         setReturnS32(ctx, static_cast<int32_t>(consumed));
++        dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, callbackEvents);
+     }
+ 
+     void sceMpegDemuxPssRing(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -2235,8 +2313,8 @@ namespace ps2_stubs
+             });
+         }
+ 
+-        dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, callbackEvents);
+         setReturnS32(ctx, static_cast<int32_t>(consumed));
++        dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, callbackEvents);
+     }
+ 
+     void sceMpegDispCenterOffX(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -2458,11 +2536,13 @@ namespace ps2_stubs
+         // Only the producer/demux EOF is authoritative. A sequence_end_code can
+         // be observed while more PSS data is still buffered, and a decoder
+         // failure before producer EOF may still recover on a later sequence.
+-        const bool producerEnded =
+-            g_mpeg_stub_state.currentCdStreamEofSeen &&
++        const bool sameGeneration =
+             playback.cdStreamGeneration == g_mpeg_stub_state.cdStreamGeneration;
+-        const bool ended = producerEnded &&
+-                           (playback.streamEnded || (playback.decoderFailed && playback.sawInput));
++        const bool producerEnded =
++            g_mpeg_stub_state.currentCdStreamEofSeen && sameGeneration;
++        const bool ended =
++            (playback.streamEnded && sameGeneration) ||
++            (producerEnded && playback.decoderFailed && playback.sawInput);
+         const uint64_t presentationEnd = playback.presentationEndTickQ32;
+         const uint64_t currentTickQ32 = runtime != nullptr
+                                             ? (runtime->eeScheduler().currentVSyncTick() << 32u)
+@@ -2515,6 +2595,7 @@ namespace ps2_stubs
+             }
+             playback = std::move(resetState);
+         }
++        setReturnU32(ctx, 1u);
+         uint8_t *base = getMemPtr(rdram, param_1);
+         if (!base)
+         {
+@@ -2532,7 +2613,6 @@ namespace ps2_stubs
+         mpegGuestWrite32(rdram, param_1 + 0x08, 0u);
+         mpegGuestWrite32(rdram, inner + 0x80, 0xFFFFFFFFu);
+         mpegGuestWrite32(rdram, inner + 0xAC, 0u);
+-        mpegGuestWrite32(rdram, 0x171904u, 0u);
+     }
+ 
+     void sceMpegResetDefaultPtsGap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+index 21b7659..ee07fb2 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+@@ -594,6 +594,11 @@ namespace ps2_stubs
+ 
+     void sceSifRpcLoop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        (void)rdram;
++        if (runtime != nullptr)
++        {
++            runtime->eeScheduler().sleepCurrent();
++        }
+         setReturnS32(ctx, 0);
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+index 07fcd29..9faf569 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -708,14 +708,17 @@ namespace ps2_syscalls
+         uint32_t sid = getRegU32(ctx, 5);
+         uint32_t func = getRegU32(ctx, 6);
+         uint32_t buf = getRegU32(ctx, 7);
+-        // stack args: cfunc, cbuf, qd...
+-        uint32_t sp = getRegU32(ctx, 29);
+-        uint32_t cfunc = 0;
+-        uint32_t cbuf = 0;
+-        uint32_t qd = 0;
+-        readStackU32(rdram, sp, 0x10, cfunc);
+-        readStackU32(rdram, sp, 0x14, cbuf);
+-        readStackU32(rdram, sp, 0x18, qd);
++        // EE n32 ABI passes args 5..7 in $t0 ($8), $t1 ($9), $t2 ($10); fall back to O32 stack.
++        uint32_t cfunc = getRegU32(ctx, 8);
++        uint32_t cbuf = getRegU32(ctx, 9);
++        uint32_t qd = getRegU32(ctx, 10);
++        if (cfunc == 0u && cbuf == 0u && qd == 0u)
++        {
++            uint32_t sp = getRegU32(ctx, 29);
++            readStackU32(rdram, sp, 0x10, cfunc);
++            readStackU32(rdram, sp, 0x14, cbuf);
++            readStackU32(rdram, sp, 0x18, qd);
++        }
+ 
+         t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
+         if (!sd)
+@@ -1005,4 +1008,121 @@ namespace ps2_syscalls
+         uint32_t queuePtr = getRegU32(ctx, 4);
+         setReturnS32(ctx, static_cast<int32_t>(queuePtr));
+     }
++
++    uint32_t findRegisteredEeRpcServer(uint32_t sid)
++    {
++        std::lock_guard<std::mutex> lock(g_rpc_mutex);
++        const auto it = g_rpc_servers.find(sid);
++        return it != g_rpc_servers.end() ? it->second.sd_ptr : 0u;
++    }
++
++    bool dispatchEeRpcCall(uint8_t *rdram,
++                           PS2Runtime *runtime,
++                           uint32_t sid,
++                           uint32_t fno,
++                           const void *sendData,
++                           uint32_t sendSize,
++                           uint32_t iopRecvAddr,
++                           uint32_t recvSize,
++                           int32_t wakeIopThreadId) noexcept
++    {
++        if (!rdram || !runtime)
++            return false;
++
++        uint32_t sdPtr = 0u;
++        {
++            std::lock_guard<std::mutex> lock(g_rpc_mutex);
++            const auto it = g_rpc_servers.find(sid);
++            if (it != g_rpc_servers.end())
++                sdPtr = it->second.sd_ptr;
++        }
++        if (sdPtr == 0u)
++            return false;
++
++        t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
++        if (!sd || sd->func == 0u || !runtime->hasFunction(sd->func))
++            return false;
++
++        const uint32_t sdFunc = sd->func;
++        const uint32_t sdBuf = sd->buf;
++
++        if (sendSize > 0u && sendData != nullptr)
++        {
++            if (sdBuf == 0u)
++                return false;
++            const auto *srcBytes = static_cast<const uint8_t *>(sendData);
++            for (uint32_t i = 0u; i < sendSize; ++i)
++            {
++                uint8_t *dst = getMemPtr(rdram, sdBuf + i);
++                if (!dst)
++                    return false;
++                *dst = srcBytes[i];
++            }
++        }
++
++        static std::atomic<uint32_t> s_logCount{0u};
++        const uint32_t n = s_logCount.fetch_add(1u, std::memory_order_relaxed);
++        if (n < 10u)
++        {
++            std::cerr << "[iop->ee rpc] #" << (n + 1u)
++                      << " sid=0x" << std::hex << sid
++                      << " func=0x" << sdFunc
++                      << " fno=" << std::dec << fno
++                      << " ssize=" << sendSize
++                      << " rsize=" << recvSize
++                      << " wakeIopTid=" << wakeIopThreadId << std::endl;
++        }
++
++        try
++        {
++            GuestInvocation invocation{};
++            invocation.kind = GuestInvocationKind::RpcCallback;
++            invocation.tag = sid;
++            invocation.context = runtime->cpu();
++            invocation.context.pc = sdFunc;
++            SET_GPR_U32(&invocation.context, 4, fno);
++            SET_GPR_U32(&invocation.context, 5, sdBuf);
++            SET_GPR_U32(&invocation.context, 6, sendSize);
++            SET_GPR_U32(&invocation.context, 7, 0u);
++            SET_GPR_U32(&invocation.context, 29, 0u);
++            SET_GPR_U32(&invocation.context, 31, 0u);
++            invocation.onComplete = [runtime, rdram, sdBuf, iopRecvAddr, recvSize, wakeIopThreadId](const R5900Context &finishedCtx, R5900Context &)
++            {
++                if (iopRecvAddr != 0u && recvSize > 0u)
++                {
++                    const uint32_t retPtr = getRegU32(&finishedCtx, 2);
++                    const uint32_t replyPtr = (retPtr != 0u) ? retPtr : sdBuf;
++                    if (replyPtr != 0u)
++                    {
++                        std::vector<uint8_t> replyBuf(recvSize);
++                        bool ok = true;
++                        for (uint32_t i = 0u; i < recvSize; ++i)
++                        {
++                            const uint8_t *src = getConstMemPtr(rdram, replyPtr + i);
++                            if (!src)
++                            {
++                                ok = false;
++                                break;
++                            }
++                            replyBuf[i] = *src;
++                        }
++                        if (ok)
++                        {
++                            (void)runtime->writeIopMemory(iopRecvAddr, replyBuf.data(), replyBuf.size());
++                        }
++                    }
++                }
++                if (wakeIopThreadId > 0)
++                {
++                    (void)runtime->wakeupIopThread(wakeIopThreadId);
++                }
++            };
++            runtime->eeScheduler().queueInvocation(std::move(invocation));
++            return true;
++        }
++        catch (...)
++        {
++            return false;
++        }
++    }
+ }
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.h b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.h
+index 5e9a446..6529fb9 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.h
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.h
+@@ -17,4 +17,14 @@ namespace ps2_syscalls
+     void sceSifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceRpcGetPacket(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    uint32_t findRegisteredEeRpcServer(uint32_t sid);
++    bool dispatchEeRpcCall(uint8_t *rdram,
++                           PS2Runtime *runtime,
++                           uint32_t sid,
++                           uint32_t fno,
++                           const void *sendData,
++                           uint32_t sendSize,
++                           uint32_t iopRecvAddr,
++                           uint32_t recvSize,
++                           int32_t wakeIopThreadId) noexcept;
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_ipu.cpp b/ps2xRuntime/src/lib/ps2_ipu.cpp
+index 238edd3..53621a2 100644
+--- a/ps2xRuntime/src/lib/ps2_ipu.cpp
++++ b/ps2xRuntime/src/lib/ps2_ipu.cpp
+@@ -1,7 +1,10 @@
+ #include "runtime/ps2_ipu.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <iostream>
+ #include <iterator>
+@@ -272,6 +275,7 @@ void Ps2Ipu::reset()
+     m_dmaInput.clear();
+     m_dmaCursor = 0;
+     m_output.clear();
++    m_outputCursor = 0;
+     m_releasedBytes = 0;
+     m_releaseCycles = 0;
+     m_intraMatrix.fill(16u);
+@@ -285,9 +289,6 @@ void Ps2Ipu::reset()
+ 
+ uint32_t Ps2Ipu::readRegister(uint32_t address) const
+ {
+-    const uint32_t fifoQw = static_cast<uint32_t>((m_fifo.size() - std::min<size_t>(m_fifo.size(), (m_bitPos / 128u) * 16u)) / 16u);
+-    // OFC must count only readable data: games poll it before reading OUT_FIFO with lq.
+-    const uint32_t outQw = static_cast<uint32_t>(std::min<size_t>(outputBytes() / 16u, 8u));
+     switch (address & ~3u)
+     {
+     case kRegCmd:
+@@ -295,13 +296,33 @@ uint32_t Ps2Ipu::readRegister(uint32_t address) const
+     case kRegCmd + 4u:
+         return busy() ? kCtrlBusy : 0u;
+     case kRegCtrl:
++    {
++        const uint32_t fifoQw = static_cast<uint32_t>((m_fifo.size() - std::min<size_t>(m_fifo.size(), (m_bitPos / 128u) * 16u)) / 16u);
++        // OFC must count only readable data: games poll it before reading OUT_FIFO with lq.
++        const uint32_t outQw = static_cast<uint32_t>(std::min<size_t>(outputBytes() / 16u, 8u));
+         return (m_ctrl & kCtrlWritable) | (m_commandError ? kCtrlEcd : 0u) | (m_startCodeSeen ? kCtrlScd : 0u) |
+                (std::min(fifoQw, 8u) & 0xFu) | ((outQw & 0xFu) << 4u) | (busy() ? kCtrlBusy : 0u);
++    }
+     case kRegBp:
++    {
++        const uint32_t fifoQw = static_cast<uint32_t>((m_fifo.size() - std::min<size_t>(m_fifo.size(), (m_bitPos / 128u) * 16u)) / 16u);
+         return (m_bitPos % 128u) | ((std::min(fifoQw, 8u) & 0xFu) << 8u);
++    }
+     case kRegTop:
+     {
+         // BSTOP shows the next 32 bits without consuming them; reads must not disturb the stream.
++        if (m_bitPos + 32u <= m_fifo.size() * 8u)
++        {
++            const uint32_t firstByte = m_bitPos / 8u;
++            uint64_t window = 0;
++            for (uint32_t i = 0; i < 5u; ++i)
++            {
++                const size_t index = firstByte + i;
++                window = (window << 8u) | (index < m_fifo.size() ? m_fifo[index] : 0u);
++            }
++            const uint32_t shift = 8u - (m_bitPos & 7u);
++            return static_cast<uint32_t>((window >> shift) & 0xFFFFFFFFull);
++        }
+         Ps2Ipu &self = const_cast<Ps2Ipu &>(*this);
+         const Snapshot state = self.snapshot();
+         uint32_t value = 0;
+@@ -358,7 +379,8 @@ void Ps2Ipu::writeInputFifo(const uint8_t *quadword)
+ 
+ void Ps2Ipu::advance(uint64_t eeCycles)
+ {
+-    if (m_releasedBytes >= m_output.size())
++    const size_t pending = m_output.size() - m_outputCursor;
++    if (m_releasedBytes >= pending)
+     {
+         m_releaseCycles = 0;
+         return;
+@@ -369,7 +391,7 @@ void Ps2Ipu::advance(uint64_t eeCycles)
+     if (m_releaseCycles < kEeCyclesPerMacroblock)
+         return;
+     m_releaseCycles = 0;
+-    m_releasedBytes = m_output.size();
++    m_releasedBytes = pending;
+ }
+ 
+ bool Ps2Ipu::readOutputFifo(uint8_t *quadword)
+@@ -409,9 +431,23 @@ void Ps2Ipu::inputAvailable()
+ size_t Ps2Ipu::takeOutput(uint8_t *destination, size_t maxBytes)
+ {
+     const size_t count = std::min(maxBytes, outputBytes());
+-    std::copy_n(m_output.begin(), count, destination);
+-    m_output.erase(m_output.begin(), m_output.begin() + static_cast<std::ptrdiff_t>(count));
++    if (count == 0u)
++        return 0u;
++    std::memcpy(destination, m_output.data() + m_outputCursor, count);
++    m_outputCursor += count;
+     m_releasedBytes -= count;
++    if (m_outputCursor == m_output.size())
++    {
++        m_output.clear();
++        m_outputCursor = 0u;
++    }
++    else if (m_outputCursor >= 65536u && m_outputCursor * 2u >= m_output.size())
++    {
++        const size_t remaining = m_output.size() - m_outputCursor;
++        std::memmove(m_output.data(), m_output.data() + m_outputCursor, remaining);
++        m_output.resize(remaining);
++        m_outputCursor = 0u;
++    }
+     return count;
+ }
+ 
+@@ -427,19 +463,57 @@ void Ps2Ipu::restore(const Snapshot &state)
+     m_dcPred = state.dcPred;
+     m_quantizerScale = state.quantizerScale;
+     m_output.resize(state.outputSize);
+-    m_releasedBytes = std::min(m_releasedBytes, m_output.size());
++    m_releasedBytes = std::min(m_releasedBytes, m_output.size() - m_outputCursor);
+ }
+ 
+ void Ps2Ipu::runCommand()
+ {
++    const uint32_t op = m_cmd >> 28;
++    if (op == kCmdFdec)
++    {
++        const uint32_t nextBit = m_bitPos + (m_cmd & 0x3Fu);
++        if (nextBit + 32u <= m_fifo.size() * 8u)
++        {
++            m_bitPos = nextBit;
++            const uint32_t firstByte = nextBit >> 3u;
++            uint64_t window = 0;
++            for (uint32_t i = 0; i < 5u; ++i)
++            {
++                const size_t index = firstByte + i;
++                window = (window << 8u) | (index < m_fifo.size() ? m_fifo[index] : 0u);
++            }
++            m_cmdData = static_cast<uint32_t>((window >> (8u - (nextBit & 7u))) & 0xFFFFFFFFull);
++            m_pending = false;
++            m_busy = false;
++            if (m_bitPos >= 1024u)
++                discardConsumed();
++            if (liveFifoBytes() < kFifoBytes)
++                refill();
++            return;
++        }
++    }
++    if (op == kCmdCsc)
++    {
++        commandCsc();
++        if ((m_cmd & 0x7FFu) == 0u)
++        {
++            m_pending = false;
++            m_busy = false;
++            discardConsumed();
++            refill();
++        }
++        return;
++    }
+     const Snapshot state = snapshot();
+     try
+     {
+         executeCommand();
+         m_pending = false;
+         m_busy = false;
+-        discardConsumed();
+-        refill();
++        if (m_bitPos >= 1024u)
++            discardConsumed();
++        if (liveFifoBytes() < kFifoBytes)
++            refill();
+     }
+     catch (const NeedInput &)
+     {
+@@ -611,28 +685,54 @@ void Ps2Ipu::commandSetth()
+ 
+ void Ps2Ipu::commandCsc()
+ {
+-    const uint32_t count = m_cmd & 0x7FFu;
++    uint32_t remaining = m_cmd & 0x7FFu;
+     const bool rgb16 = (m_cmd & (1u << 27)) != 0u;
+     const bool dither = (m_cmd & (1u << 26)) != 0u;
+-    for (uint32_t mb = 0; mb < count; ++mb)
++    while (remaining > 0u)
+     {
+-        // RAW8 input is byte-aligned: copy what the FIFO already holds instead of 384 getBits calls.
++        const Snapshot mbState = snapshot();
+         uint8_t raw[384];
+-        size_t filled = 0;
+-        while (filled < sizeof(raw))
++        try
+         {
+-            if ((m_bitPos & 7u) == 0u && m_bitPos / 8u < m_fifo.size())
++            // RAW8 input is byte-aligned: copy what the FIFO already holds instead of 384 getBits calls.
++            size_t filled = 0;
++            while (filled < sizeof(raw))
+             {
+-                const size_t available = std::min(sizeof(raw) - filled, m_fifo.size() - m_bitPos / 8u);
+-                std::memcpy(raw + filled, m_fifo.data() + m_bitPos / 8u, available);
+-                filled += available;
+-                m_bitPos += static_cast<uint32_t>(available * 8u);
+-                continue;
++                if ((m_bitPos & 7u) == 0u && m_bitPos / 8u < m_fifo.size())
++                {
++                    const size_t available = std::min(sizeof(raw) - filled, m_fifo.size() - m_bitPos / 8u);
++                    std::memcpy(raw + filled, m_fifo.data() + m_bitPos / 8u, available);
++                    filled += available;
++                    m_bitPos += static_cast<uint32_t>(available * 8u);
++                    continue;
++                }
++                raw[filled++] = static_cast<uint8_t>(getBits(8));
++            }
++        }
++        catch (const NeedInput &)
++        {
++            restore(mbState);
++            m_cmd = (m_cmd & ~0x7FFu) | remaining;
++            discardConsumed();
++            static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++            if (s_diagBl1)
++            {
++                static std::atomic<uint32_t> s_needLogs{0u};
++                if (s_needLogs.fetch_add(1u, std::memory_order_relaxed) < 10u)
++                {
++                    std::fprintf(stderr, "[diag:ipu] CSC NeedInput rem=%u fifo=%zu out=%zu\n",
++                                 remaining, m_fifo.size(), m_output.size() - m_outputCursor);
++                }
+             }
+-            raw[filled++] = static_cast<uint8_t>(getBits(8));
++            return;
+         }
+         emitMacroblock(raw, raw + 256, raw + 320, rgb16, dither);
++        --remaining;
++        m_cmd = (m_cmd & ~0x7FFu) | remaining;
++        if (m_bitPos >= 16384u)
++            discardConsumed();
+     }
++    discardConsumed();
+ }
+ 
+ void Ps2Ipu::commandVdec()
+@@ -1023,75 +1123,214 @@ bool Ps2Ipu::decodeIntraBlock(int component, int16_t *block)
+     }
+ }
+ 
+-static int inverseDctRows(const int16_t *coefficients, double (&rows)[8][8], int (&live)[8])
++namespace
+ {
+-    // Most coded rows are all zero and contribute exactly nothing, so only the others are transformed and summed.
+-    const auto &c = tables().cosine;
+-    int count = 0;
+-    for (int y = 0; y < 8; ++y)
++    // IEEE-1180 / MPEG-2 Chen-Wang fixed-point 1D IDCT constants: Wk = round(2048 * sqrt(2) * cos(k*pi/16))
++    constexpr int32_t kIdctW1 = 2841;
++    constexpr int32_t kIdctW2 = 2676;
++    constexpr int32_t kIdctW3 = 2408;
++    constexpr int32_t kIdctW5 = 1609;
++    constexpr int32_t kIdctW6 = 1108;
++    constexpr int32_t kIdctW7 = 565;
++
++    inline void idctRow(const int16_t *src, int32_t *dst)
+     {
+-        const int16_t *row = coefficients + y * 8;
+-        if ((row[0] | row[1] | row[2] | row[3] | row[4] | row[5] | row[6] | row[7]) == 0)
+-            continue;
+-        live[count++] = y;
+-        for (int x = 0; x < 8; ++x)
++        int32_t x0 = src[0];
++        int32_t x1 = src[4];
++        int32_t x2 = src[6];
++        int32_t x3 = src[2];
++        int32_t x4 = src[1];
++        int32_t x5 = src[7];
++        int32_t x6 = src[5];
++        int32_t x7 = src[3];
++
++        if ((x1 | x2 | x3 | x4 | x5 | x6 | x7) == 0)
+         {
+-            double value = 0.0;
+-            for (int u = 0; u < 8; ++u)
+-                value += c[x][u] * row[u];
+-            rows[y][x] = value;
++            const int32_t dc = x0 << 3;
++            dst[0] = dc;
++            dst[1] = dc;
++            dst[2] = dc;
++            dst[3] = dc;
++            dst[4] = dc;
++            dst[5] = dc;
++            dst[6] = dc;
++            dst[7] = dc;
++            return;
+         }
++
++        x0 = (x0 << 11) + 128;
++        int32_t x8 = kIdctW7 * (x4 + x5);
++        x4 = x8 + (kIdctW1 - kIdctW7) * x4;
++        x5 = x8 - (kIdctW1 + kIdctW7) * x5;
++        x8 = kIdctW3 * (x6 + x7);
++        x6 = x8 - (kIdctW3 - kIdctW5) * x6;
++        x7 = x8 - (kIdctW3 + kIdctW5) * x7;
++
++        x8 = x0 + (x1 << 11);
++        x0 -= (x1 << 11);
++        x1 = kIdctW6 * (x3 + x2);
++        x2 = x1 - (kIdctW2 + kIdctW6) * x2;
++        x3 = x1 + (kIdctW2 - kIdctW6) * x3;
++        x1 = x4 + x6;
++        x4 -= x6;
++        x6 = x5 + x7;
++        x5 -= x7;
++
++        x7 = x8 + x3;
++        x8 -= x3;
++        x3 = x0 + x2;
++        x0 -= x2;
++        x2 = (181 * (x4 + x5) + 128) >> 8;
++        x4 = (181 * (x4 - x5) + 128) >> 8;
++
++        dst[0] = (x7 + x1) >> 8;
++        dst[1] = (x3 + x2) >> 8;
++        dst[2] = (x0 + x4) >> 8;
++        dst[3] = (x8 + x6) >> 8;
++        dst[4] = (x8 - x6) >> 8;
++        dst[5] = (x0 - x4) >> 8;
++        dst[6] = (x3 - x2) >> 8;
++        dst[7] = (x7 - x1) >> 8;
++    }
++
++    inline void idctCol(const int32_t *col, int32_t *out)
++    {
++        int32_t x0 = col[0 * 8];
++        int32_t x1 = col[4 * 8];
++        int32_t x2 = col[6 * 8];
++        int32_t x3 = col[2 * 8];
++        int32_t x4 = col[1 * 8];
++        int32_t x5 = col[7 * 8];
++        int32_t x6 = col[5 * 8];
++        int32_t x7 = col[3 * 8];
++
++        if ((x1 | x2 | x3 | x4 | x5 | x6 | x7) == 0)
++        {
++            const int32_t dc = (x0 + 32) >> 6;
++            out[0] = dc;
++            out[1] = dc;
++            out[2] = dc;
++            out[3] = dc;
++            out[4] = dc;
++            out[5] = dc;
++            out[6] = dc;
++            out[7] = dc;
++            return;
++        }
++
++        x0 = (x0 << 8) + 8192;
++        x1 <<= 8;
++        int32_t x8 = kIdctW7 * (x4 + x5) + 4;
++        x4 = (x8 + (kIdctW1 - kIdctW7) * x4) >> 3;
++        x5 = (x8 - (kIdctW1 + kIdctW7) * x5) >> 3;
++        x8 = kIdctW3 * (x6 + x7) + 4;
++        x6 = (x8 - (kIdctW3 - kIdctW5) * x6) >> 3;
++        x7 = (x8 - (kIdctW3 + kIdctW5) * x7) >> 3;
++
++        x8 = x0 + x1;
++        x0 -= x1;
++        x1 = kIdctW6 * (x3 + x2) + 4;
++        x2 = (x1 - (kIdctW2 + kIdctW6) * x2) >> 3;
++        x3 = (x1 + (kIdctW2 - kIdctW6) * x3) >> 3;
++        x1 = x4 + x6;
++        x4 -= x6;
++        x6 = x5 + x7;
++        x5 -= x7;
++
++        x7 = x8 + x3;
++        x8 -= x3;
++        x3 = x0 + x2;
++        x0 -= x2;
++        x2 = (181 * (x4 + x5) + 128) >> 8;
++        x4 = (181 * (x4 - x5) + 128) >> 8;
++
++        out[0] = (x7 + x1) >> 14;
++        out[1] = (x3 + x2) >> 14;
++        out[2] = (x0 + x4) >> 14;
++        out[3] = (x8 + x6) >> 14;
++        out[4] = (x8 - x6) >> 14;
++        out[5] = (x0 - x4) >> 14;
++        out[6] = (x3 - x2) >> 14;
++        out[7] = (x7 - x1) >> 14;
+     }
+-    return count;
+ }
+ 
+ void Ps2Ipu::inverseDctSigned(const int16_t *coefficients, int16_t *destination, int stride, bool intra) const
+ {
+-    // Intra blocks are pixels (0..255); residuals saturate to the 9-bit range motion compensation adds.
+-    uint8_t pixels[64];
+-    if (intra)
++    int32_t tmp[64];
++    for (int y = 0; y < 8; ++y)
++        idctRow(coefficients + y * 8, tmp + y * 8);
++
++    int32_t colOut[8];
++    const int minVal = intra ? 0 : -256;
++    for (int x = 0; x < 8; ++x)
+     {
+-        inverseDct(coefficients, pixels, 8);
++        idctCol(tmp + x, colOut);
+         for (int y = 0; y < 8; ++y)
+-            for (int x = 0; x < 8; ++x)
+-                destination[y * stride + x] = pixels[y * 8 + x];
+-        return;
++            destination[y * stride + x] = static_cast<int16_t>(std::clamp(colOut[y], minVal, 255));
+     }
+-    double rows[8][8];
+-    int live[8];
+-    const int liveRows = inverseDctRows(coefficients, rows, live);
+-    const auto &c = tables().cosine;
+-    for (int x = 0; x < 8; ++x)
+-        for (int y = 0; y < 8; ++y)
+-        {
+-            double value = 0.0;
+-            for (int i = 0; i < liveRows; ++i)
+-                value += c[y][live[i]] * rows[live[i]][x];
+-            destination[y * stride + x] = static_cast<int16_t>(std::clamp(static_cast<int>(std::floor(value / 4.0 + 0.5)), -256, 255));
+-        }
+ }
+ 
+-
+ void Ps2Ipu::inverseDct(const int16_t *coefficients, uint8_t *destination, int stride) const
+ {
+-    double rows[8][8];
+-    int live[8];
+-    const int liveRows = inverseDctRows(coefficients, rows, live);
+-    const auto &c = tables().cosine;
++    int32_t tmp[64];
++    for (int y = 0; y < 8; ++y)
++        idctRow(coefficients + y * 8, tmp + y * 8);
++
++    int32_t colOut[8];
+     for (int x = 0; x < 8; ++x)
+     {
++        idctCol(tmp + x, colOut);
+         for (int y = 0; y < 8; ++y)
+-        {
+-            double value = 0.0;
+-            for (int i = 0; i < liveRows; ++i)
+-                value += c[y][live[i]] * rows[live[i]][x];
+-            destination[y * stride + x] = clampByte(static_cast<int>(std::floor(value / 4.0 + 0.5)));
+-        }
++            destination[y * stride + x] = clampByte(colOut[y]);
+     }
+ }
+ 
+ void Ps2Ipu::emitMacroblock(const uint8_t *luma, const uint8_t *cb, const uint8_t *cr, bool rgb16, bool dither)
+ {
++    if (!rgb16 && m_threshold0 == 0u && m_threshold1 == 0u)
++    {
++        const size_t oldSize = m_output.size();
++        m_output.resize(oldSize + 1024u);
++        uint32_t *dst = reinterpret_cast<uint32_t *>(m_output.data() + oldSize);
++        auto clampU8 = [](int v) noexcept -> uint32_t
++        {
++            return static_cast<uint32_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
++        };
++        for (int cy = 0; cy < 8; ++cy)
++        {
++            const uint8_t *yRow0 = luma + (cy * 2) * 16;
++            const uint8_t *yRow1 = yRow0 + 16;
++            const uint8_t *cbRow = cb + cy * 8;
++            const uint8_t *crRow = cr + cy * 8;
++            uint32_t *outRow0 = dst + (cy * 2) * 16;
++            uint32_t *outRow1 = outRow0 + 16;
++            for (int cx = 0; cx < 8; ++cx)
++            {
++                const int u = static_cast<int>(cbRow[cx]) - 128;
++                const int v = static_cast<int>(crRow[cx]) - 128;
++                const int rv = 0xCC * v;
++                const int guv = -0x68 * v - 0x32 * u;
++                const int bu = 0x102 * u;
++
++                auto packPx = [&](uint8_t yv) noexcept -> uint32_t
++                {
++                    const int lum = 0x95 * (static_cast<int>(yv) - 16);
++                    const uint32_t r = clampU8((lum + rv) >> 7);
++                    const uint32_t g = clampU8((lum + guv) >> 7);
++                    const uint32_t b = clampU8((lum + bu) >> 7);
++                    return r | (g << 8) | (b << 16) | 0x80000000u;
++                };
++                const int x = cx * 2;
++                outRow0[x]     = packPx(yRow0[x]);
++                outRow0[x + 1] = packPx(yRow0[x + 1]);
++                outRow1[x]     = packPx(yRow1[x]);
++                outRow1[x + 1] = packPx(yRow1[x + 1]);
++            }
++        }
++        return;
++    }
++
+     static constexpr int kDither[4][4] = {{-4, 0, -3, 1}, {2, -2, 3, -1}, {-3, 1, -4, 0}, {3, -1, 2, -2}};
+     uint8_t pixels[1024];
+     uint8_t *out = pixels;
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index 0535620..b479cd6 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -337,12 +337,16 @@ bool PS2Memory::initialize(size_t ramSize)
+     {
+         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+         m_completedDmacCauses.clear();
++        m_hasCompletedDmacCauses.store(false, std::memory_order_release);
+     }
+     m_codeRegions.clear();
+     m_path3Masked = false;
+     m_path3MaskedFifo.clear();
+     m_vif1PendingPath2ImageQwc = 0u;
+     m_vif1PendingPath2DirectHl = false;
++    m_vif1Stalled = false;
++    m_vif1StalledData.clear();
++    m_fromIpuActive = false;
+     resetEeTimers();
+ 
+     try
+@@ -1012,6 +1016,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+     if (scratch)
+     {
+         storeScalar<uint32_t>(m_scratchpad, physAddr, PS2_SCRATCHPAD_SIZE, value, "write32 scratchpad", address);
++        return;
+     }
+     else if (physAddr < PS2_RAM_SIZE)
+     {
+@@ -1019,6 +1024,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+         markModified(address, 4);
+ 
+         storeScalar<uint32_t>(m_rdram, physAddr, PS2_RAM_SIZE, value, "write32 rdram", address);
++        return;
+     }
+     else
+     {
+@@ -1069,11 +1075,13 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+     if (scratch)
+     {
+         storeScalar<uint64_t>(m_scratchpad, physAddr, PS2_SCRATCHPAD_SIZE, value, "write64 scratchpad", address);
++        return;
+     }
+     else if (physAddr < PS2_RAM_SIZE)
+     {
+         markModified(address, 8);
+         storeScalar<uint64_t>(m_rdram, physAddr, PS2_RAM_SIZE, value, "write64 rdram", address);
++        return;
+     }
+     else
+     {
+@@ -1120,6 +1128,22 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+         processVIF1Data(fifoData, sizeof(fifoData));
+         return;
+     }
++    if (!scratch && physAddr == 0x10006000u) // GIF_FIFO
++    {
++        static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++        if (s_diagBl1)
++        {
++            static std::atomic<uint32_t> s_diagGifFifoCount{0u};
++            const uint32_t n = s_diagGifFifoCount.fetch_add(1u, std::memory_order_relaxed);
++            if (n < 10u)
++            {
++                const uint64_t lo = _mm_extract_epi64(value, 0);
++                const uint64_t hi = _mm_extract_epi64(value, 1);
++                std::fprintf(stderr, "[diag:gif_fifo] n=%u lo=0x%016llx hi=0x%016llx\n",
++                             n, static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi));
++            }
++        }
++    }
+     if (!scratch && physAddr == 0x10007010u) // IPU_in_FIFO
+     {
+         alignas(16) uint8_t fifoData[16];
+@@ -1132,6 +1156,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+     {
+         inRange(physAddr, sizeof(__m128i), PS2_SCRATCHPAD_SIZE, "write128 scratchpad", address);
+         _mm_storeu_si128(reinterpret_cast<__m128i *>(&m_scratchpad[physAddr]), value);
++        return;
+     }
+     else if (physAddr < PS2_RAM_SIZE)
+     {
+@@ -1261,6 +1286,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                 std::memset(&vif1_regs, 0, sizeof(vif1_regs));
+                 m_vif1PendingPath2ImageQwc = 0u;
+                 m_vif1PendingPath2DirectHl = false;
++                m_vif1Stalled = false;
++                m_vif1ResumePending = false;
++                m_vif1StalledData.clear();
+                 m_path3Masked = false;
+                 if (wasPath3Masked)
+                     flushMaskedPath3Packets();
+@@ -1268,6 +1296,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+             if (value & 0x8u) // STC
+             {
+                 vif1_regs.stat &= ~((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13));
++                if (m_vif1Stalled)
++                {
++                    m_vif1Stalled = false;
++                    m_vif1ResumePending = !m_vif1StalledData.empty();
++                    if (!m_vif1InInterrupt)
++                        resumePendingVif1();
++                }
+             }
+             break;
+         case 0x10003C30u:
+@@ -1362,6 +1397,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ 
+                 uint32_t chcr = value;
+                 uint32_t mode = (chcr >> 2) & 0x3;
++                const uint32_t diagTadr = ps2DmacAddressToEe(m_ioRegisters[channelBase + 0x30]);
++                size_t diagChainBytes = 0u;
++                bool diagStalled = false;
+ 
+                 if (mode == 0 && qwc > 0)
+                 {
+@@ -1569,6 +1607,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ 
+                     if (stalled)
+                         m_stalledDrainChannel = channelBase;
++                    diagStalled = stalled;
++                    diagChainBytes = chainBuf.size();
+                     m_ioRegisters[channelBase + 0x30] = dmaRegisterAddress(tagAddr);
+                     m_ioRegisters[channelBase + 0x40] = dmaRegisterAddress(asr0);
+                     m_ioRegisters[channelBase + 0x50] = dmaRegisterAddress(asr1);
+@@ -1606,6 +1646,28 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     enqueueTransfer(madr, qwc);
+                 }
+ 
++                static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++                if (s_diagBl1 && (channelBase == 0x1000A000u || channelBase == 0x10009000u))
++                {
++                    static std::atomic<uint32_t> s_diagDmaCount{0u};
++                    const uint32_t n = s_diagDmaCount.fetch_add(1u, std::memory_order_relaxed);
++                    if (n < 40u)
++                    {
++                        std::fprintf(stderr,
++                                     "[diag:dma] n=%u ch=0x%x chcr=0x%x mode=%u qwc=%u madr=0x%x tadr=0x%x chainBytes=%zu stalled=%u path3Masked=%u\n",
++                                     n,
++                                     channelBase,
++                                     value,
++                                     mode,
++                                     qwc,
++                                     madr,
++                                     diagTadr,
++                                     diagChainBytes,
++                                     diagStalled ? 1u : 0u,
++                                     m_path3Masked ? 1u : 0u);
++                    }
++                }
++
+                 const bool autoProcessTransfers =
+                     (channelBase == 0x1000A000u) ? (m_gifPacketCallback || m_gifArbiter != nullptr) : true;
+                 if (autoProcessTransfers)
+@@ -1617,6 +1679,57 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+         return true;
+     }
+ 
++    if (address >= 0x10003C00u && address < 0x10003E00u)
++    {
++        switch (address)
++        {
++        case 0x10003C00u:
++            return vif1_regs.stat;
++        case 0x10003C30u:
++            return vif1_regs.mark;
++        case 0x10003C40u:
++            return vif1_regs.cycle;
++        case 0x10003C50u:
++            return vif1_regs.mode;
++        case 0x10003C60u:
++            return vif1_regs.num;
++        case 0x10003C70u:
++            return vif1_regs.mask;
++        case 0x10003C80u:
++            return vif1_regs.code;
++        case 0x10003C90u:
++            return vif1_regs.itops;
++        case 0x10003CA0u:
++            return vif1_regs.base;
++        case 0x10003CB0u:
++            return vif1_regs.ofst;
++        case 0x10003CC0u:
++            return vif1_regs.tops;
++        case 0x10003CD0u:
++            return vif1_regs.itop;
++        case 0x10003CE0u:
++            return vif1_regs.top;
++        case 0x10003D00u:
++            return vif1_regs.row[0];
++        case 0x10003D10u:
++            return vif1_regs.row[1];
++        case 0x10003D20u:
++            return vif1_regs.row[2];
++        case 0x10003D30u:
++            return vif1_regs.row[3];
++        case 0x10003D40u:
++            return vif1_regs.col[0];
++        case 0x10003D50u:
++            return vif1_regs.col[1];
++        case 0x10003D60u:
++            return vif1_regs.col[2];
++        case 0x10003D70u:
++            return vif1_regs.col[3];
++        default:
++            break;
++        }
++    }
++
+     if (address >= 0x10000000 && address < 0x10010000)
+     {
+         if (address >= 0x10000200 && address < 0x10000300)
+@@ -1740,6 +1853,26 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+ {
+     // libmpeg gathers motion-compensation reference blocks with a toSPR source chain, one ref tag per row.
+     static constexpr uint32_t kSprToChannel = 0x1000D400u;
++
++    auto resolveSource = [this](uint32_t address, uint32_t bytes) -> const uint8_t *
++    {
++        const uint32_t eeAddress = ps2DmacAddressToEe(address);
++        const bool scratch = isScratchpad(eeAddress);
++        uint32_t offset = 0u;
++        try
++        {
++            offset = translateAddress(eeAddress);
++        }
++        catch (const std::exception &)
++        {
++            return nullptr;
++        }
++        const uint32_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
++        if (offset > limit || bytes > limit - offset)
++            return nullptr;
++        return (scratch ? m_scratchpad : m_rdram) + offset;
++    };
++
+     uint32_t tadr = m_ioRegisters[kSprToChannel + 0x30u];
+     uint32_t madr = m_ioRegisters[kSprToChannel + 0x10u];
+     uint32_t sadr = m_ioRegisters[kSprToChannel + 0x80u] & 0x3FF0u;
+@@ -1749,11 +1882,11 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+ 
+     for (int tags = 0; tags < 65536; ++tags)
+     {
+-        std::vector<uint8_t> tagBytes;
+-        if (!appendDmaSource(tadr, 16u, tagBytes))
++        const uint8_t *tagPtr = resolveSource(tadr, 16u);
++        if (!tagPtr)
+             break;
+         uint64_t tag = 0;
+-        std::memcpy(&tag, tagBytes.data(), sizeof(tag));
++        std::memcpy(&tag, tagPtr, sizeof(tag));
+         const uint32_t tagQwc = static_cast<uint32_t>(tag & 0xFFFFu);
+         const uint32_t id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
+         const uint32_t addr = static_cast<uint32_t>(tag >> 32u);
+@@ -1797,13 +1930,22 @@ bool PS2Memory::processToScratchpadChain(uint32_t chcr)
+             break;
+         }
+ 
+-        std::vector<uint8_t> data;
+-        if (tagQwc != 0u && !appendDmaSource(madr, tagQwc * 16u, data))
+-            break;
+-        for (size_t offset = 0; offset < data.size(); offset += 16u)
++        if (tagQwc != 0u)
+         {
+-            std::memcpy(m_scratchpad + sadr, data.data() + offset, 16u);
+-            sadr = (sadr + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
++            const uint32_t byteCount = tagQwc * 16u;
++            const uint8_t *src = resolveSource(madr, byteCount);
++            if (!src)
++                break;
++            uint32_t bytesLeft = byteCount;
++            uint32_t copied = 0u;
++            while (bytesLeft != 0u)
++            {
++                const uint32_t chunk = std::min(bytesLeft, PS2_SCRATCHPAD_SIZE - sadr);
++                std::memcpy(m_scratchpad + sadr, src + copied, chunk);
++                copied += chunk;
++                bytesLeft -= chunk;
++                sadr = (sadr + chunk) & (PS2_SCRATCHPAD_SIZE - 1u);
++            }
+         }
+         madr += tagQwc * 16u;
+         if (end || (tagInterrupts && ((tag >> 31u) & 1u) != 0u))
+@@ -1846,14 +1988,40 @@ bool PS2Memory::tryStartIpuDma(uint32_t channelBase, uint32_t chcr)
+ {
+     static constexpr uint32_t kFromIpu = 0x1000B000u;
+     static constexpr uint32_t kToIpu = 0x1000B400u;
++    static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
+     if (channelBase == kFromIpu)
+     {
++        if (s_diagBl1)
++        {
++            static std::atomic<uint32_t> s_fromLogs{0u};
++            static std::atomic<uint32_t> s_fromBigLogs{0u};
++            const uint32_t qwc = m_ioRegisters[kFromIpu + 0x20u];
++            if ((qwc >= 0x100u && s_fromBigLogs.fetch_add(1u, std::memory_order_relaxed) < 10u) ||
++                s_fromLogs.fetch_add(1u, std::memory_order_relaxed) < 10u)
++            {
++                std::fprintf(stderr, "[diag:ipu] start fromIPU madr=0x%x qwc=0x%x chcr=0x%x\n",
++                             m_ioRegisters[kFromIpu + 0x10u], qwc, chcr);
++            }
++        }
+         // Real IPU output trails the CPU, so games re-arm fromIPU before any data moves; drain lazily.
++        m_fromIpuActive = true;
+         return true;
+     }
+     if (channelBase != kToIpu)
+         return false;
+ 
++    if (s_diagBl1)
++    {
++        static std::atomic<uint32_t> s_toLogs{0u};
++        static std::atomic<uint32_t> s_toBigLogs{0u};
++        const uint32_t qwc = m_ioRegisters[kToIpu + 0x20u];
++        if ((qwc >= 0x100u && s_toBigLogs.fetch_add(1u, std::memory_order_relaxed) < 10u) ||
++            s_toLogs.fetch_add(1u, std::memory_order_relaxed) < 10u)
++        {
++            std::fprintf(stderr, "[diag:ipu] start toIPU madr=0x%x qwc=0x%x tadr=0x%x chcr=0x%x\n",
++                         m_ioRegisters[kToIpu + 0x10u], qwc, m_ioRegisters[kToIpu + 0x30u], chcr);
++        }
++    }
+     // The channel stays live: the IPU pulls quadwords as its FIFO drains (see pullToIpu).
+     m_toIpuLastTag = false;
+     m_ipu.inputAvailable();
+@@ -1974,32 +2142,44 @@ size_t PS2Memory::pullToIpu(uint8_t *destination, size_t maxQuadwords)
+ 
+ void PS2Memory::serviceIpuDma()
+ {
++    if (!m_fromIpuActive)
++        return;
+     static constexpr uint32_t kFromIpu = 0x1000B000u;
+     uint32_t &chcr = m_ioRegisters[kFromIpu];
+     if ((chcr & 0x100u) == 0u)
++    {
++        m_fromIpuActive = false;
+         return;
++    }
+     uint32_t &madr = m_ioRegisters[kFromIpu + 0x10u];
+     uint32_t &qwc = m_ioRegisters[kFromIpu + 0x20u];
+     // fromIPU stays active until the decoder has produced the requested quadwords.
+     uint32_t drainedTo = 0u;
+-    while ((qwc & 0xFFFFu) != 0u && m_ipu.outputBytes() >= 16u)
++    const uint32_t qwcCount = qwc & 0xFFFFu;
++    const size_t availQw = m_ipu.outputBytes() / 16u;
++    if (qwcCount != 0u && availQw != 0u)
+     {
+-        alignas(16) uint8_t quadword[16];
+-        m_ipu.takeOutput(quadword, sizeof(quadword));
+         const uint32_t eeAddress = ps2DmacAddressToEe(madr);
+         const bool scratch = isScratchpad(eeAddress);
+         const uint32_t offset = translateAddress(eeAddress);
+         uint8_t *base = scratch ? m_scratchpad : m_rdram;
+         const uint32_t limit = scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+-        if (offset + 16u > limit)
+-            break;
+-        std::memcpy(base + offset, quadword, sizeof(quadword));
+-        if (!scratch)
+-            markModified(offset, sizeof(quadword));
+-        madr += 16u;
+-        qwc = (qwc & 0xFFFF0000u) | ((qwc & 0xFFFFu) - 1u);
+-        if (!scratch)
+-            drainedTo = offset + 16u;
++        if (offset < limit)
++        {
++            const size_t maxQw = std::min<size_t>({static_cast<size_t>(qwcCount), availQw, static_cast<size_t>((limit - offset) / 16u)});
++            if (maxQw > 0u)
++            {
++                const size_t bytes = maxQw * 16u;
++                m_ipu.takeOutput(base + offset, bytes);
++                if (!scratch)
++                {
++                    markModified(offset, static_cast<uint32_t>(bytes));
++                    drainedTo = offset + static_cast<uint32_t>(bytes);
++                }
++                madr += static_cast<uint32_t>(bytes);
++                qwc = (qwc & 0xFFFF0000u) | (qwcCount - static_cast<uint32_t>(maxQw));
++            }
++        }
+     }
+     if (drainedTo != 0u)
+         advanceDmaStallAddress(kStallSourceFromIpu, drainedTo);
+@@ -2009,7 +2189,24 @@ void PS2Memory::serviceIpuDma()
+ 
+ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
+ {
++    if (cause == 3u)
++        m_fromIpuActive = false;
+     static constexpr uint32_t kDStat = 0x1000E010u;
++    static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++    if (s_diagBl1 && (cause == 3u || cause == 4u))
++    {
++        static std::atomic<uint32_t> s_doneLogs{0u};
++        static std::atomic<uint32_t> s_donePostLogs{0u};
++        static std::atomic<uint32_t> s_totalDone{0u};
++        const uint32_t total = s_totalDone.fetch_add(1u, std::memory_order_relaxed);
++        const bool show = (s_doneLogs.fetch_add(1u, std::memory_order_relaxed) < 10u) ||
++                          (total >= 100u && s_donePostLogs.fetch_add(1u, std::memory_order_relaxed) < 10u);
++        if (show)
++        {
++            std::fprintf(stderr, "[diag:ipu] complete #%u ch=%u qwc=0x%x outRem=%zu\n",
++                         total, cause, m_ioRegisters[channelBase + 0x20u], m_ipu.outputBytes());
++        }
++    }
+     m_ioRegisters[channelBase] &= ~0x100u;
+ 
+     uint32_t dstat = m_ioRegisters.count(kDStat) ? m_ioRegisters[kDStat] : 0u;
+@@ -2024,6 +2221,21 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
+     queueCompletedDmacCause(cause);
+ }
+ 
++void PS2Memory::resumePendingVif1()
++{
++    if (!m_vif1ResumePending || m_vif1Stalled)
++        return;
++    m_vif1ResumePending = false;
++    std::vector<uint8_t> resume;
++    resume.swap(m_vif1StalledData);
++    if (!resume.empty())
++    {
++        processVIF1Data(resume.data(), static_cast<uint32_t>(resume.size()));
++        if (m_gifArbiter)
++            m_gifArbiter->drain();
++    }
++}
++
+ void PS2Memory::processPendingTransfers()
+ {
+     const bool hadGif = !m_pendingGifTransfers.empty();
+@@ -2043,9 +2255,11 @@ void PS2Memory::processPendingTransfers()
+         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+     }
+ 
+-    for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
++    std::vector<PendingTransfer> pendingGif;
++    pendingGif.swap(m_pendingGifTransfers);
++    for (size_t idx = 0; idx < pendingGif.size(); ++idx)
+     {
+-        auto &p = m_pendingGifTransfers[idx];
++        auto &p = pendingGif[idx];
+         if (!p.chainData.empty())
+         {
+             m_seenGifCopy = true;
+@@ -2105,10 +2319,11 @@ void PS2Memory::processPendingTransfers()
+             }
+         }
+     }
+-    m_pendingGifTransfers.clear();
+ 
+-    const bool hadVif0 = !m_pendingVif0Transfers.empty();
+-    for (auto &p : m_pendingVif0Transfers)
++    std::vector<PendingTransfer> pendingVif0;
++    pendingVif0.swap(m_pendingVif0Transfers);
++    const bool hadVif0 = !pendingVif0.empty();
++    for (auto &p : pendingVif0)
+     {
+         if (!p.chainData.empty())
+         {
+@@ -2163,10 +2378,11 @@ void PS2Memory::processPendingTransfers()
+             }
+         }
+     }
+-    m_pendingVif0Transfers.clear();
+ 
+-    const bool hadVif1 = !m_pendingVif1Transfers.empty();
+-    for (auto &p : m_pendingVif1Transfers)
++    std::vector<PendingTransfer> pendingVif1;
++    pendingVif1.swap(m_pendingVif1Transfers);
++    const bool hadVif1 = !pendingVif1.empty();
++    for (auto &p : pendingVif1)
+     {
+         if (!p.chainData.empty())
+         {
+@@ -2221,7 +2437,6 @@ void PS2Memory::processPendingTransfers()
+             }
+         }
+     }
+-    m_pendingVif1Transfers.clear();
+ 
+     if (m_gifArbiter)
+         m_gifArbiter->drain();
+@@ -2273,6 +2488,7 @@ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
+ {
+     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+     m_completedDmacCauses.push_back(cause);
++    m_hasCompletedDmacCauses.store(true, std::memory_order_release);
+ }
+ 
+ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
+@@ -2280,6 +2496,7 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
+     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
+     std::vector<uint32_t> causes;
+     causes.swap(m_completedDmacCauses);
++    m_hasCompletedDmacCauses.store(false, std::memory_order_release);
+     return causes;
+ }
+ 
+@@ -2715,6 +2932,57 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+         return stat;
+     }
+ 
++    if (address >= 0x10003C00u && address < 0x10003E00u)
++    {
++        switch (address)
++        {
++        case 0x10003C00u:
++            return vif1_regs.stat;
++        case 0x10003C30u:
++            return vif1_regs.mark;
++        case 0x10003C40u:
++            return vif1_regs.cycle;
++        case 0x10003C50u:
++            return vif1_regs.mode;
++        case 0x10003C60u:
++            return vif1_regs.num;
++        case 0x10003C70u:
++            return vif1_regs.mask;
++        case 0x10003C80u:
++            return vif1_regs.code;
++        case 0x10003C90u:
++            return vif1_regs.itops;
++        case 0x10003CA0u:
++            return vif1_regs.base;
++        case 0x10003CB0u:
++            return vif1_regs.ofst;
++        case 0x10003CC0u:
++            return vif1_regs.tops;
++        case 0x10003CD0u:
++            return vif1_regs.itop;
++        case 0x10003CE0u:
++            return vif1_regs.top;
++        case 0x10003D00u:
++            return vif1_regs.row[0];
++        case 0x10003D10u:
++            return vif1_regs.row[1];
++        case 0x10003D20u:
++            return vif1_regs.row[2];
++        case 0x10003D30u:
++            return vif1_regs.row[3];
++        case 0x10003D40u:
++            return vif1_regs.col[0];
++        case 0x10003D50u:
++            return vif1_regs.col[1];
++        case 0x10003D60u:
++            return vif1_regs.col[2];
++        case 0x10003D70u:
++            return vif1_regs.col[3];
++        default:
++            break;
++        }
++    }
++
+     if (address >= 0x10000000 && address < 0x10010000)
+     {
+         if (address >= 0x10008000 && address < 0x1000F000)

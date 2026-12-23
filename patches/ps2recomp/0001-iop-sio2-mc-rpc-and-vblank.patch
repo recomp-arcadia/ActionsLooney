@@ -1,0 +1,1496 @@
+diff --git a/ps2xIOP/include/ps2x/iop/iop_host.h b/ps2xIOP/include/ps2x/iop/iop_host.h
+index da2bcbf..34d71fb 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_host.h
++++ b/ps2xIOP/include/ps2x/iop/iop_host.h
+@@ -137,6 +137,33 @@ namespace ps2x::iop
+             return false;
+         }
+ 
++        // Look up an EE-side SIF RPC server registered via sceSifRegisterRpc.
++        virtual uint32_t findEeRpcServer(uint32_t sid) const
++        {
++            (void)sid;
++            return 0u;
++        }
++
++        // Invoke an EE-side SIF RPC server asynchronously; if wakeIopThreadId > 0,
++        // the host wakes that IOP thread after copying any reply into iopRecvAddr.
++        virtual bool callEeRpc(uint32_t sid,
++                               uint32_t fno,
++                               const void *sendData,
++                               uint32_t sendSize,
++                               uint32_t iopRecvAddr,
++                               uint32_t recvSize,
++                               int32_t wakeIopThreadId)
++        {
++            (void)sid;
++            (void)fno;
++            (void)sendData;
++            (void)sendSize;
++            (void)iopRecvAddr;
++            (void)recvSize;
++            (void)wakeIopThreadId;
++            return false;
++        }
++
+         virtual void log(LogLevel level, std::string_view message) = 0;
+     };
+ }
+diff --git a/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+index 3c39b7e..a61eae6 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -29,6 +29,8 @@ namespace ps2x::iop
+         // Returns the id of the physical IRX whose image contains the IOP address, or -1.
+         [[nodiscard]] int32_t findModuleByAddress(uint32_t iopAddress) const noexcept;
+         void runEeCycles(uint64_t eeCycles) noexcept;
++        [[nodiscard]] bool wakeupThread(int32_t threadId) noexcept;
++        void setPadInputState(uint16_t buttons, uint8_t rx, uint8_t ry, uint8_t lx, uint8_t ly) noexcept;
+ 
+         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
+         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+index bed5106..21e5c36 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -2,8 +2,12 @@
+ 
+ #include "iop_memory.h"
+ #include "../iop_emulator_const.h"
++#include "../services/iop_rpc.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ 
+ namespace ps2x::iop::detail
+ {
+@@ -28,6 +32,9 @@ namespace ps2x::iop::detail
+         m_threads.clear();
+         m_semaphores.clear();
+         m_eventFlags.clear();
++        m_alarms.clear();
++        m_earliestAlarmCycle = (std::numeric_limits<uint64_t>::max)();
++        m_servicingAlarms = false;
+         m_nextThreadId = 1;
+         m_nextSemaphoreId = 1;
+         m_nextEventFlagId = 1;
+@@ -204,17 +211,7 @@ namespace ps2x::iop::detail
+         case 26:
+         {
+             const int id = static_cast<int>(cpu.gpr[4]);
+-            const auto it = m_threads.find(id);
+-            if (it == m_threads.end())
+-            {
+-                setV0(-1);
+-                return true;
+-            }
+-            if (it->second.state == IopThreadState::Sleep)
+-                it->second.state = IopThreadState::Ready;
+-            else
+-                ++it->second.wakeupCount;
+-            setV0(0);
++            setV0(wakeupThread(id) ? 0 : -1);
+             return true;
+         }
+         case 27:
+@@ -276,12 +273,43 @@ namespace ps2x::iop::detail
+             m_memory.write32(cpu.gpr[4] + 4u, static_cast<uint32_t>(currentCycle >> 32u));
+             setV0(0);
+             return true;
+-        case 35:
+-        case 36:
+-        case 37:
+-        case 38:
++        case 35: // SetAlarm
++        case 36: // iSetAlarm
++        {
++            const uint32_t clockAddr = cpu.gpr[4];
++            const uint32_t function = cpu.gpr[5];
++            const uint32_t common = cpu.gpr[6];
++            if (clockAddr == 0u || function == 0u)
++            {
++                setV0(-400);
++                return true;
++            }
++            const uint64_t delayCycles = static_cast<uint64_t>(m_memory.read32(clockAddr)) |
++                                         (static_cast<uint64_t>(m_memory.read32(clockAddr + 4u)) << 32u);
++            const uint64_t fireCycle = currentCycle + std::max<uint64_t>(delayCycles, 1u);
++            m_alarms.push_back(Alarm{fireCycle, function, common, cpu.gpr[28]});
++            m_earliestAlarmCycle = std::min(m_earliestAlarmCycle, fireCycle);
+             setV0(0);
+             return true;
++        }
++        case 37: // CancelAlarm
++        case 38: // iCancelAlarm
++        {
++            const uint32_t function = cpu.gpr[4];
++            const uint32_t common = cpu.gpr[5];
++            const auto it = std::find_if(m_alarms.begin(), m_alarms.end(),
++                                         [&](const Alarm &a)
++                                         { return a.function == function && a.common == common; });
++            if (it == m_alarms.end())
++            {
++                setV0(-428); // KE_NOT_FOUND_HANDLER
++                return true;
++            }
++            m_alarms.erase(it);
++            updateEarliestAlarmCycle();
++            setV0(0);
++            return true;
++        }
+         case 39: // USec2SysClock
+         {
+             const uint64_t cycles = (static_cast<uint64_t>(cpu.gpr[4]) * kIopClockHz) / 1'000'000ull;
+@@ -710,6 +738,18 @@ namespace ps2x::iop::detail
+         cpu.yielded = true;
+     }
+ 
++    bool IopKernel::wakeupThread(int id) noexcept
++    {
++        const auto it = m_threads.find(id);
++        if (it == m_threads.end())
++            return false;
++        if (it->second.state == IopThreadState::Sleep)
++            it->second.state = IopThreadState::Ready;
++        else
++            ++it->second.wakeupCount;
++        return true;
++    }
++
+     IopThread *IopKernel::beginNextReady(uint64_t currentCycle)
+     {
+         IopThread *next = nullptr;
+@@ -745,7 +785,7 @@ namespace ps2x::iop::detail
+ 
+     uint64_t IopKernel::nextWakeCycle(uint64_t fallback) const
+     {
+-        uint64_t nextWake = fallback;
++        uint64_t nextWake = std::min(fallback, m_earliestAlarmCycle);
+         for (const auto &[id, thread] : m_threads)
+         {
+             if (thread.state == IopThreadState::Delay)
+@@ -754,6 +794,65 @@ namespace ps2x::iop::detail
+         return nextWake;
+     }
+ 
++    void IopKernel::updateEarliestAlarmCycle() noexcept
++    {
++        uint64_t earliest = (std::numeric_limits<uint64_t>::max)();
++        for (const Alarm &alarm : m_alarms)
++            earliest = std::min(earliest, alarm.fireCycle);
++        m_earliestAlarmCycle = earliest;
++    }
++
++    void IopKernel::serviceDueAlarms(uint64_t currentCycle, IopGuestExecutor &executor)
++    {
++        if (m_servicingAlarms || currentCycle < m_earliestAlarmCycle || m_alarms.empty())
++            return;
++
++        std::vector<Alarm> due;
++        for (auto it = m_alarms.begin(); it != m_alarms.end();)
++        {
++            if (it->fireCycle <= currentCycle)
++            {
++                due.push_back(*it);
++                it = m_alarms.erase(it);
++            }
++            else
++            {
++                ++it;
++            }
++        }
++        updateEarliestAlarmCycle();
++        if (due.empty())
++            return;
++
++        struct Guard
++        {
++            bool &flag;
++            ~Guard() { flag = false; }
++        };
++        m_servicingAlarms = true;
++        Guard guard{m_servicingAlarms};
++
++        for (const Alarm &alarm : due)
++        {
++            if (alarm.function == 0u)
++                continue;
++            const uint32_t nextCycles = executor.executeGuestFunctionWithBudget(
++                alarm.function,
++                alarm.common,
++                0u,
++                0u,
++                0u,
++                alarm.gp,
++                100000u);
++            if (nextCycles != 0u)
++            {
++                const uint64_t nextFire = currentCycle + static_cast<uint64_t>(nextCycles);
++                m_alarms.push_back(Alarm{nextFire, alarm.function, alarm.common, alarm.gp});
++                m_earliestAlarmCycle = std::min(m_earliestAlarmCycle, nextFire);
++            }
++        }
++    }
++
+     void IopKernel::endTimeslice(IopThread &thread, uint32_t returnSentinel)
+     {
+         thread.sliceEnded = false;
+@@ -800,5 +899,14 @@ namespace ps2x::iop::detail
+                 m_maybeDeadThreads = true;
+             }
+         }
++        m_alarms.erase(
++            std::remove_if(m_alarms.begin(), m_alarms.end(),
++                           [&](const Alarm &a)
++                           {
++                               const uint32_t pc = IopMemory::physicalAddress(a.function);
++                               return pc >= base && pc < base + size;
++                           }),
++            m_alarms.end());
++        updateEarliestAlarmCycle();
+     }
+ }
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
+index 96a5dd2..ea87c13 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.h
++++ b/ps2xIOP/src/emulator/core/iop_kernel.h
+@@ -4,10 +4,13 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <limits>
+ #include <map>
++#include <vector>
+ 
+ namespace ps2x::iop::detail
+ {
++    class IopGuestExecutor;
+     class IopMemory;
+ 
+     enum class IopThreadState : uint8_t
+@@ -64,15 +67,22 @@ namespace ps2x::iop::detail
+ 
+         void sleepCurrent(IopCpuState &cpu);
+         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
++        [[nodiscard]] bool wakeupThread(int id) noexcept;
+ 
+         [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
+         [[nodiscard]] uint64_t nextWakeCycle(uint64_t fallback) const;
++        void serviceDueAlarms(uint64_t currentCycle, IopGuestExecutor &executor);
++        [[nodiscard]] uint64_t earliestAlarmCycle() const noexcept { return m_earliestAlarmCycle; }
+         void endTimeslice(IopThread &thread, uint32_t returnSentinel);
+         void cleanupDeadThreads();
+         void terminateThreadsInRange(uint32_t base, uint32_t size);
+ 
+         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+         [[nodiscard]] bool inThread() const noexcept { return m_currentThread != nullptr; }
++        [[nodiscard]] int currentThreadId() const noexcept
++        {
++            return m_currentThread != nullptr ? static_cast<int>(m_currentThread->id) : -1;
++        }
+         // Priority of the thread now running, or -1 outside any thread.
+         [[nodiscard]] int currentPriority() const noexcept
+         {
+@@ -106,10 +116,19 @@ namespace ps2x::iop::detail
+             uint32_t option = 0;
+         };
+ 
++        struct Alarm
++        {
++            uint64_t fireCycle = 0u;
++            uint32_t function = 0u;
++            uint32_t common = 0u;
++            uint32_t gp = 0u;
++        };
++
+         [[nodiscard]] bool referThreadStatus(int id, uint32_t outputAddress);
+         void wakeOneSemaphore(int id);
+         [[nodiscard]] static bool eventSatisfied(const EventFlag &event, uint32_t bits, uint32_t mode);
+         void wakeEventWaiters(EventFlag &event);
++        void updateEarliestAlarmCycle() noexcept;
+ 
+         IopMemory &m_memory;
+         std::map<int, IopThread> m_threads;
+@@ -117,6 +136,9 @@ namespace ps2x::iop::detail
+         bool m_maybeDeadThreads = false;
+         std::map<int, Semaphore> m_semaphores;
+         std::map<int, EventFlag> m_eventFlags;
++        std::vector<Alarm> m_alarms;
++        uint64_t m_earliestAlarmCycle = (std::numeric_limits<uint64_t>::max)();
++        bool m_servicingAlarms = false;
+         uint32_t m_nextThreadId = 1;
+         uint32_t m_nextSemaphoreId = 1;
+         uint32_t m_nextEventFlagId = 1;
+diff --git a/ps2xIOP/src/emulator/core/iop_memory.h b/ps2xIOP/src/emulator/core/iop_memory.h
+index 370dad2..308fdd6 100644
+--- a/ps2xIOP/src/emulator/core/iop_memory.h
++++ b/ps2xIOP/src/emulator/core/iop_memory.h
+@@ -139,6 +139,10 @@ namespace ps2x::iop::detail
+         void mixSpu2(uint32_t frames, std::vector<int16_t> &out);
+         [[nodiscard]] uint32_t spu2FramesUntilBlock() const noexcept { return m_spu2.framesUntilBlock(); }
+         [[nodiscard]] IopSpu2 &spu2() noexcept { return m_spu2; }
++        void setPadInputState(uint16_t buttons, uint8_t rx, uint8_t ry, uint8_t lx, uint8_t ly) noexcept
++        {
++            m_sio2.setPadInputState(buttons, rx, ry, lx, ly);
++        }
+         // Attaches a raw memory card image to a SIO2 port; a missing file is created blank on first access.
+         bool attachMemoryCard(size_t port, const std::string &path);
+         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
+diff --git a/ps2xIOP/src/emulator/core/iop_sio2.cpp b/ps2xIOP/src/emulator/core/iop_sio2.cpp
+index b36915a..591848b 100644
+--- a/ps2xIOP/src/emulator/core/iop_sio2.cpp
++++ b/ps2xIOP/src/emulator/core/iop_sio2.cpp
+@@ -1,6 +1,8 @@
+ #include "iop_sio2.h"
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ #include <filesystem>
+ #include <iostream>
+ #include <vector>
+@@ -20,6 +22,166 @@ namespace ps2x::iop::detail
+         constexpr uint32_t kRecvTwoPortsOpen = 0x200u;
+         constexpr uint32_t kCtrlStart = 0x1u;
+         constexpr uint32_t kCtrlResetFifos = 0xCu;
++
++        uint8_t ps2McByteParity(uint8_t b) noexcept
++        {
++            const auto odd = [](uint8_t v) noexcept -> uint8_t
++            {
++                v ^= static_cast<uint8_t>(v >> 4);
++                v ^= static_cast<uint8_t>(v >> 2);
++                v ^= static_cast<uint8_t>(v >> 1);
++                return static_cast<uint8_t>(v & 1u);
++            };
++            uint8_t out = 0u;
++            if (odd(static_cast<uint8_t>(b & 0x55u))) out |= 0x01u;
++            if (odd(static_cast<uint8_t>(b & 0x33u))) out |= 0x02u;
++            if (odd(static_cast<uint8_t>(b & 0x0Fu))) out |= 0x04u;
++            if (odd(static_cast<uint8_t>(b & 0xAAu))) out |= 0x10u;
++            if (odd(static_cast<uint8_t>(b & 0xCCu))) out |= 0x20u;
++            if (odd(static_cast<uint8_t>(b & 0xF0u))) out |= 0x40u;
++            if (odd(b)) out |= 0x80u;
++            return out;
++        }
++
++        void computePs2McPageEcc(const uint8_t *pageData, uint8_t *spareOut) noexcept
++        {
++            for (size_t q = 0; q < 4u; ++q)
++            {
++                const uint8_t *chunk = pageData + q * 128u;
++                uint8_t cp = 0x77u;
++                uint8_t lp0 = 0x7Fu;
++                uint8_t lp1 = 0x7Fu;
++                for (size_t i = 0; i < 128u; ++i)
++                {
++                    const uint8_t p = ps2McByteParity(chunk[i]);
++                    cp ^= static_cast<uint8_t>(p & 0x77u);
++                    if ((p & 0x80u) != 0u)
++                    {
++                        lp0 ^= static_cast<uint8_t>((~i) & 0x7Fu);
++                        lp1 ^= static_cast<uint8_t>(i & 0x7Fu);
++                    }
++                }
++                spareOut[q * 3u + 0u] = cp;
++                spareOut[q * 3u + 1u] = lp0;
++                spareOut[q * 3u + 2u] = lp1;
++            }
++            spareOut[12] = 0xFFu;
++            spareOut[13] = 0xFFu;
++            spareOut[14] = 0xFFu;
++            spareOut[15] = 0xFFu;
++        }
++
++        void writeLe16(uint8_t *dst, size_t off, uint16_t v) noexcept
++        {
++            dst[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
++            dst[off + 1u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
++        }
++
++        void writeLe32(uint8_t *dst, size_t off, uint32_t v) noexcept
++        {
++            dst[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
++            dst[off + 1u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
++            dst[off + 2u] = static_cast<uint8_t>((v >> 16) & 0xFFu);
++            dst[off + 3u] = static_cast<uint8_t>((v >> 24) & 0xFFu);
++        }
++
++        // Format a blank 8 MB PS2 Memory Card (Sony PS2 Memory Card Format 1.2.0.0)
++        // with superblock, indirect FAT, FAT, root directory ('.' / '..'), and valid ECC.
++        void formatPs2MemoryCardImage(std::vector<uint8_t> &image)
++        {
++            constexpr uint32_t kPageSize = IopMemoryCard::kPageSize;
++            constexpr uint32_t kRawPageSize = IopMemoryCard::kRawPageSize;
++            constexpr uint32_t kPagesPerCluster = 2u;
++            constexpr uint32_t kClustersPerCard = IopMemoryCard::kPageCount / kPagesPerCluster; // 8192
++            constexpr uint32_t kIfcCluster = 8u;
++            constexpr uint32_t kFatStartCluster = 9u;
++            constexpr uint32_t kFatClusterCount = 32u;
++            constexpr uint32_t kAllocOffset = kFatStartCluster + kFatClusterCount; // 41
++            constexpr uint32_t kBackupBlock1 = 1023u;
++            constexpr uint32_t kBackupBlock2 = 1022u;
++            constexpr uint32_t kAllocEnd = (kBackupBlock2 * (IopMemoryCard::kPagesPerBlock / kPagesPerCluster)) - kAllocOffset; // 8135
++
++            image.assign(static_cast<size_t>(kRawPageSize) * IopMemoryCard::kPageCount, 0xFFu);
++
++            auto writePage = [&](uint32_t pageIdx, const uint8_t *data512)
++            {
++                uint8_t *dst = image.data() + static_cast<size_t>(pageIdx) * kRawPageSize;
++                std::copy_n(data512, kPageSize, dst);
++                computePs2McPageEcc(data512, dst + kPageSize);
++            };
++
++            // 1. Superblock (page 0)
++            std::array<uint8_t, kPageSize> sb{};
++            sb.fill(0x00u);
++            static constexpr char kMagic[] = "Sony PS2 Memory Card Format ";
++            static constexpr char kVersion[] = "1.2.0.0";
++            std::copy_n(kMagic, 28, sb.data());
++            std::copy_n(kVersion, 7, sb.data() + 0x1C);
++            writeLe16(sb.data(), 0x28, static_cast<uint16_t>(kPageSize));
++            writeLe16(sb.data(), 0x2A, static_cast<uint16_t>(kPagesPerCluster));
++            writeLe16(sb.data(), 0x2C, static_cast<uint16_t>(IopMemoryCard::kPagesPerBlock));
++            writeLe16(sb.data(), 0x2E, 0xFF00u);
++            writeLe32(sb.data(), 0x30, kClustersPerCard);
++            writeLe32(sb.data(), 0x34, kAllocOffset);
++            writeLe32(sb.data(), 0x38, kAllocEnd);
++            writeLe32(sb.data(), 0x3C, 0u); // rootdir_cluster (relative to alloc_offset)
++            writeLe32(sb.data(), 0x40, kBackupBlock1);
++            writeLe32(sb.data(), 0x44, kBackupBlock2);
++            for (uint32_t i = 0; i < 32u; ++i)
++                writeLe32(sb.data(), 0x50u + i * 4u, i == 0u ? kIfcCluster : 0u);
++            for (uint32_t i = 0; i < 32u; ++i)
++                writeLe32(sb.data(), 0xD0u + i * 4u, 0xFFFFFFFFu);
++            sb[0x150] = 2u;    // PS2 memory card
++            sb[0x151] = 0x2Bu; // CF_USE_ECC | CF_BAD_BLOCK (erases to 0xFF)
++            writePage(0u, sb.data());
++
++            // 2. Indirect FAT (cluster 8 = pages 16..17)
++            std::array<uint8_t, kPageSize * kPagesPerCluster> ifc{};
++            ifc.fill(0xFFu);
++            for (uint32_t i = 0; i < kFatClusterCount; ++i)
++                writeLe32(ifc.data(), i * 4u, kFatStartCluster + i);
++            writePage(kIfcCluster * kPagesPerCluster + 0u, ifc.data());
++            writePage(kIfcCluster * kPagesPerCluster + 1u, ifc.data() + kPageSize);
++
++            // 3. FAT (clusters 9..40 = pages 18..81)
++            for (uint32_t fc = 0; fc < kFatClusterCount; ++fc)
++            {
++                std::array<uint8_t, kPageSize * kPagesPerCluster> fat{};
++                for (uint32_t e = 0; e < 256u; ++e)
++                {
++                    const uint32_t idx = fc * 256u + e;
++                    uint32_t val = 0x7FFFFFFFu; // free cluster
++                    if (idx == 0u || idx >= kAllocEnd)
++                        val = 0xFFFFFFFFu; // root dir (EOF) or beyond alloc_end
++                    writeLe32(fat.data(), e * 4u, val);
++                }
++                const uint32_t physCluster = kFatStartCluster + fc;
++                writePage(physCluster * kPagesPerCluster + 0u, fat.data());
++                writePage(physCluster * kPagesPerCluster + 1u, fat.data() + kPageSize);
++            }
++
++            // 4. Root directory (cluster 41 = pages 82..83): '.' and '..'
++            const auto initDirEntry = [](uint8_t *entry, const char *name, uint32_t length)
++            {
++                std::fill_n(entry, kPageSize, uint8_t{0u});
++                writeLe16(entry, 0x00, 0x8427u); // DF_READ|WRITE|EXEC|DIR|0400|EXISTS
++                writeLe32(entry, 0x04, length);
++                static constexpr uint8_t kTime[8] = {0u, 0u, 0u, 0u, 1u, 1u, 0xD4u, 0x07u}; // 2004-01-01
++                std::copy_n(kTime, 8, entry + 0x08);
++                writeLe32(entry, 0x10, 0u); // cluster 0
++                writeLe32(entry, 0x14, 0u); // dir_entry 0
++                std::copy_n(kTime, 8, entry + 0x18);
++                writeLe32(entry, 0x20, 0u); // attr
++                for (size_t i = 0; name[i] != '\0' && i < 31u; ++i)
++                    entry[0x40u + i] = static_cast<uint8_t>(name[i]);
++            };
++            std::array<uint8_t, kPageSize> dotEntry{};
++            std::array<uint8_t, kPageSize> dotDotEntry{};
++            initDirEntry(dotEntry.data(), ".", 2u);
++            initDirEntry(dotDotEntry.data(), "..", 0u);
++            writePage(kAllocOffset * kPagesPerCluster + 0u, dotEntry.data());
++            writePage(kAllocOffset * kPagesPerCluster + 1u, dotDotEntry.data());
++        }
+     }
+ 
+     void IopMemoryCard::attach(const std::string &path)
+@@ -51,12 +213,14 @@ namespace ps2x::iop::detail
+         const size_t expected = static_cast<size_t>(kRawPageSize) * kPageCount;
+         if (!std::filesystem::exists(path, ec))
+         {
+-            // A new card is blank flash; the game formats it like a fresh retail card.
++            // Initialize a new 8 MB card as a pre-formatted PS2 Memory Card (like PCSX2)
++            // so games that do not offer an in-game format flow can save immediately.
+             std::ofstream create(path, std::ios::binary);
+             if (!create)
+                 return false;
+-            const std::vector<uint8_t> blank(expected, 0xFFu);
+-            create.write(reinterpret_cast<const char *>(blank.data()), static_cast<std::streamsize>(blank.size()));
++            std::vector<uint8_t> formatted;
++            formatPs2MemoryCardImage(formatted);
++            create.write(reinterpret_cast<const char *>(formatted.data()), static_cast<std::streamsize>(formatted.size()));
+             if (!create)
+                 return false;
+         }
+@@ -67,6 +231,13 @@ namespace ps2x::iop::detail
+         m_image.assign(expected, 0xFFu);
+         m_file.read(reinterpret_cast<char *>(m_image.data()), static_cast<std::streamsize>(m_image.size()));
+         m_file.clear();
++        // Auto-format previously created blank all-0xFF card images on first open.
++        if (std::all_of(m_image.begin(), m_image.begin() + static_cast<std::ptrdiff_t>(kRawPageSize),
++                        [](uint8_t b) { return b == 0xFFu; }))
++        {
++            formatPs2MemoryCardImage(m_image);
++            flush(0u, m_image.size());
++        }
+         m_path = path;
+         terminator = 0x55;
+         m_transferAddress = 0;
+@@ -207,18 +378,27 @@ namespace ps2x::iop::detail
+             break;
+         case 0x1F808268u:
+             m_ctrl = value;
+-            if ((value & kCtrlResetFifos) != 0u)
+-            {
+-                m_fifoIn.clear();
+-                m_fifoOut.clear();
+-            }
+             if ((value & kCtrlStart) != 0u)
+             {
+                 // Replies are produced as bytes arrive, so the transfer is complete once it starts.
++                static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
+                 if (m_istat == 0u)
+                     m_interruptPending = true;
++                else if (s_diagBl1)
++                {
++                    static std::atomic<uint32_t> s_dropIrqLogs{0u};
++                    if (s_dropIrqLogs.fetch_add(1u, std::memory_order_relaxed) < 10u)
++                    {
++                        std::fprintf(stderr, "[diag:sio2] kCtrlStart with m_istat=0x%x ctrl=0x%x\n", m_istat, value);
++                    }
++                }
+                 m_istat |= 1u;
+             }
++            else if ((value & kCtrlResetFifos) != 0u)
++            {
++                m_fifoIn.clear();
++                m_fifoOut.clear();
++            }
+             break;
+         case 0x1F80826Cu:
+             m_recv1 = value;
+@@ -356,7 +536,22 @@ namespace ps2x::iop::detail
+ 
+     void IopDualShock2::reset() noexcept
+     {
+-        *this = IopDualShock2{};
++        m_analog = false;
++        m_config = false;
++        m_pressure = false;
++        m_vibrationMap = {0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF};
++        m_inputState.store(0x00007F7F7F7FFFFFull, std::memory_order_relaxed);
++    }
++
++    void IopDualShock2::setInputState(uint16_t buttons, uint8_t rx, uint8_t ry, uint8_t lx, uint8_t ly) noexcept
++    {
++        const uint64_t packed =
++            static_cast<uint64_t>(buttons) |
++            (static_cast<uint64_t>(rx) << 16u) |
++            (static_cast<uint64_t>(ry) << 24u) |
++            (static_cast<uint64_t>(lx) << 32u) |
++            (static_cast<uint64_t>(ly) << 40u);
++        m_inputState.store(packed, std::memory_order_relaxed);
+     }
+ 
+     uint8_t IopDualShock2::modeId() const noexcept
+@@ -375,14 +570,71 @@ namespace ps2x::iop::detail
+         { return index < command.size() ? command[index] : 0u; };
+         const uint8_t cmd = arg(0);
+         const uint8_t id = modeId();
++        static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++        if (s_diagBl1)
++        {
++            static std::atomic<uint32_t> s_ds2Logs{0u};
++            static std::atomic<uint32_t> s_ds2CfgLogs{0u};
++            const uint32_t n = s_ds2Logs.fetch_add(1u, std::memory_order_relaxed);
++            const uint16_t btns = static_cast<uint16_t>(m_inputState.load(std::memory_order_relaxed) & 0xFFFFu);
++            if (n == 0u || n == 1u || n == 10u || n == 30u || n == 60u || n == 120u)
++            {
++                std::fprintf(stderr, "[diag:ds2] n=%u cmd=0x%02x id=0x%02x btns=0x%04x len=%zu\n",
++                             n, static_cast<uint32_t>(cmd), static_cast<uint32_t>(id), static_cast<uint32_t>(btns), command.size());
++            }
++            if (btns != 0xFFFFu)
++            {
++                static std::atomic<uint32_t> s_ds2BtnLogs{0u};
++                if (s_ds2BtnLogs.fetch_add(1u, std::memory_order_relaxed) < 10u)
++                {
++                    std::fprintf(stderr, "[diag:ds2:btn] cmd=0x%02x id=0x%02x btns=0x%04x\n",
++                                 static_cast<uint32_t>(cmd), static_cast<uint32_t>(id), static_cast<uint32_t>(btns));
++                }
++            }
++            if (cmd != 0x42u)
++            {
++                const uint32_t c = s_ds2CfgLogs.fetch_add(1u, std::memory_order_relaxed);
++                if (c < 20u)
++                {
++                    std::fprintf(stderr, "[diag:ds2:cfg] c=%u cmd=0x%02x id=0x%02x len=%zu a1=0x%02x a2=0x%02x\n",
++                                 c, static_cast<uint32_t>(cmd), static_cast<uint32_t>(id), command.size(),
++                                 static_cast<uint32_t>(arg(1)), static_cast<uint32_t>(arg(2)));
++                }
++            }
++        }
+         std::vector<uint8_t> data;
+         const auto pollData = [this]()
+         {
+-            std::vector<uint8_t> state = {0xFFu, 0xFFu};
++            const uint64_t packed = m_inputState.load(std::memory_order_relaxed);
++            const uint16_t buttons = static_cast<uint16_t>(packed & 0xFFFFu);
++            const uint8_t rx = static_cast<uint8_t>((packed >> 16u) & 0xFFu);
++            const uint8_t ry = static_cast<uint8_t>((packed >> 24u) & 0xFFu);
++            const uint8_t lx = static_cast<uint8_t>((packed >> 32u) & 0xFFu);
++            const uint8_t ly = static_cast<uint8_t>((packed >> 40u) & 0xFFu);
++            std::vector<uint8_t> state = {
++                static_cast<uint8_t>(buttons & 0xFFu),
++                static_cast<uint8_t>(buttons >> 8u)};
+             if (m_analog || m_config)
+-                state.insert(state.end(), {0x7Fu, 0x7Fu, 0x7Fu, 0x7Fu});
++                state.insert(state.end(), {rx, ry, lx, ly});
+             if (m_pressure && !m_config)
+-                state.insert(state.end(), 12u, 0x00u);
++            {
++                constexpr std::array<uint16_t, 12> kPressureMasks{
++                    0x0020u, // Right
++                    0x0080u, // Left
++                    0x0010u, // Up
++                    0x0040u, // Down
++                    0x1000u, // Triangle
++                    0x2000u, // Circle
++                    0x4000u, // Cross
++                    0x8000u, // Square
++                    0x0400u, // L1
++                    0x0800u, // R1
++                    0x0100u, // L2
++                    0x0200u  // R2
++                };
++                for (const uint16_t mask : kPressureMasks)
++                    state.push_back((buttons & mask) == 0u ? 0xFFu : 0x00u);
++            }
+             return state;
+         };
+ 
+diff --git a/ps2xIOP/src/emulator/core/iop_sio2.h b/ps2xIOP/src/emulator/core/iop_sio2.h
+index 286c2e1..5ce517b 100644
+--- a/ps2xIOP/src/emulator/core/iop_sio2.h
++++ b/ps2xIOP/src/emulator/core/iop_sio2.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <deque>
+@@ -54,6 +55,7 @@ namespace ps2x::iop::detail
+     {
+     public:
+         void reset() noexcept;
++        void setInputState(uint16_t buttons, uint8_t rx, uint8_t ry, uint8_t lx, uint8_t ly) noexcept;
+         // Answers one packet (command byte first, after the 0x01 address byte) with a reply of equal length.
+         void transfer(const std::deque<uint8_t> &command, std::deque<uint8_t> &reply);
+ 
+@@ -64,6 +66,7 @@ namespace ps2x::iop::detail
+         bool m_config = false;
+         bool m_pressure = false;
+         std::array<uint8_t, 6> m_vibrationMap{0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF};
++        std::atomic<uint64_t> m_inputState{0x00007F7F7F7FFFFFull};
+     };
+ 
+     // SIO2 serial controller (0x1F808200-0x1F808280) with DMA channels 11 (in) and 12 (out).
+@@ -79,6 +82,10 @@ namespace ps2x::iop::detail
+ 
+         void reset();
+         IopMemoryCard &card(size_t port) noexcept { return m_cards[port & 1u]; }
++        void setPadInputState(uint16_t buttons, uint8_t rx, uint8_t ry, uint8_t lx, uint8_t ly) noexcept
++        {
++            m_pad.setInputState(buttons, rx, ry, lx, ly);
++        }
+ 
+         [[nodiscard]] static bool contains(uint32_t address) noexcept { return address >= kBase && address < kEnd; }
+         uint32_t read32(uint32_t address);
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index 8589e09..59c01fd 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -297,6 +297,10 @@ namespace ps2x::iop::detail
+                 return true;
+             }
+ 
++            case 44: // sceCdGetReadPos
++                cpu.gpr[2] = 0u;
++                return true;
++
+             case 50: // sceCdSC
+             {
+                 const int32_t code = static_cast<int32_t>(a0);
+@@ -698,9 +702,20 @@ namespace ps2x::iop::detail
+             const size_t byteCount = static_cast<size_t>(byteCount64);
+             std::vector<uint8_t> bytes(byteCount, 0u);
+ 
++            auto hasChdExtension = [](const std::string &path) -> bool
++            {
++                if (path.size() < 4u)
++                    return false;
++                const std::string ext = path.substr(path.size() - 4u);
++                return (ext[0] == '.') &&
++                       (std::tolower(static_cast<unsigned char>(ext[1])) == 'c') &&
++                       (std::tolower(static_cast<unsigned char>(ext[2])) == 'h') &&
++                       (std::tolower(static_cast<unsigned char>(ext[3])) == 'd');
++            };
++
+             bool read = false;
+             const std::string imagePath = host.hostPath(HostPathKind::CdImage);
+-            if (!imagePath.empty())
++            if (!imagePath.empty() && !hasChdExtension(imagePath))
+             {
+                 if (imageHandle == 0u)
+                     imageHandle = host.openHostFile(imagePath);
+diff --git a/ps2xIOP/src/emulator/imports/iop_vblank.cpp b/ps2xIOP/src/emulator/imports/iop_vblank.cpp
+index c3bcf33..25821fa 100644
+--- a/ps2xIOP/src/emulator/imports/iop_vblank.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_vblank.cpp
+@@ -3,12 +3,26 @@
+ #include "../core/iop_cpu.h"
+ #include "../iop_emulator_const.h"
+ #include "../core/iop_kernel.h"
++#include "../services/iop_rpc.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ 
+ namespace ps2x::iop::detail
+ {
+     IopVblank::IopVblank(IopKernel &kernel) noexcept
+         : m_kernel(kernel)
+     {
++        reset();
++    }
++
++    void IopVblank::reset() noexcept
++    {
++        m_handlers.clear();
++        m_nextStartCycle = kVblankPeriodCycles;
++        m_nextEndCycle = kVblankEndPhaseCycles;
++        m_servicing = false;
+     }
+ 
+     bool IopVblank::dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
+@@ -31,12 +45,119 @@ namespace ps2x::iop::detail
+             return true;
+         }
+         case 8: // RegisterVblankHandler
++        {
++            const int startEnd = static_cast<int>(cpu.gpr[4]) & 1;
++            const int priority = static_cast<int>(cpu.gpr[5]);
++            const uint32_t function = cpu.gpr[6];
++            const uint32_t arg = cpu.gpr[7];
++            const uint32_t gp = cpu.gpr[28];
++            if (function == 0u)
++            {
++                cpu.gpr[2] = 0xFFFFFFFFu;
++                return true;
++            }
++            if (m_handlers.empty())
++            {
++                const uint64_t fieldStart = currentCycle - (currentCycle % kVblankPeriodCycles);
++                m_nextStartCycle = fieldStart + kVblankPeriodCycles;
++                m_nextEndCycle = fieldStart + kVblankEndPhaseCycles;
++                if (m_nextEndCycle <= currentCycle)
++                    m_nextEndCycle += kVblankPeriodCycles;
++            }
++            const bool exists = std::any_of(m_handlers.begin(), m_handlers.end(),
++                                            [&](const Handler &h)
++                                            { return h.startEnd == startEnd && h.function == function; });
++            if (!exists)
++            {
++                m_handlers.push_back(Handler{startEnd, priority, function, arg, gp});
++                std::stable_sort(m_handlers.begin(), m_handlers.end(),
++                                 [](const Handler &a, const Handler &b)
++                                 { return a.priority < b.priority; });
++                static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++                if (s_diagBl1)
++                {
++                    std::fprintf(stderr,
++                                 "[diag:iop_vblank] register startEnd=%d prio=%d fn=0x%x arg=0x%x total=%zu\n",
++                                 startEnd, priority, function, arg, m_handlers.size());
++                }
++            }
++            cpu.gpr[2] = 0u;
++            return true;
++        }
+         case 9: // ReleaseVblankHandler
+-            // Callback delivery is not required by the scheduler wait ABI yet.
++        {
++            const int startEnd = static_cast<int>(cpu.gpr[4]) & 1;
++            const uint32_t function = cpu.gpr[5];
++            m_handlers.erase(
++                std::remove_if(m_handlers.begin(), m_handlers.end(),
++                               [&](const Handler &h)
++                               { return h.startEnd == startEnd && h.function == function; }),
++                m_handlers.end());
+             cpu.gpr[2] = 0u;
+             return true;
++        }
+         default:
+             return false;
+         }
+     }
++
++    void IopVblank::serviceDue(uint64_t currentCycle, IopGuestExecutor &executor)
++    {
++        if (m_servicing || m_handlers.empty())
++            return;
++
++        struct Guard
++        {
++            bool &flag;
++            ~Guard() { flag = false; }
++        };
++        m_servicing = true;
++        Guard guard{m_servicing};
++
++        auto runPhase = [&](int phase)
++        {
++            const std::vector<Handler> snapshot = m_handlers;
++            for (const Handler &h : snapshot)
++            {
++                if (h.startEnd != phase || h.function == 0u)
++                    continue;
++                const uint32_t keep = executor.executeGuestFunctionWithBudget(
++                    h.function, h.arg, 0u, 0u, 0u, h.gp, 100000u);
++                if (keep == 0u)
++                {
++                    m_handlers.erase(
++                        std::remove_if(m_handlers.begin(), m_handlers.end(),
++                                       [&](const Handler &entry)
++                                       { return entry.startEnd == h.startEnd && entry.function == h.function; }),
++                        m_handlers.end());
++                }
++            }
++        };
++
++        if (currentCycle >= m_nextStartCycle)
++        {
++            const uint64_t missed = (currentCycle - m_nextStartCycle) / kVblankPeriodCycles;
++            m_nextStartCycle += (missed + 1ull) * kVblankPeriodCycles;
++            runPhase(0);
++        }
++        if (currentCycle >= m_nextEndCycle)
++        {
++            const uint64_t missed = (currentCycle - m_nextEndCycle) / kVblankPeriodCycles;
++            m_nextEndCycle += (missed + 1ull) * kVblankPeriodCycles;
++            runPhase(1);
++        }
++    }
++
++    uint64_t IopVblank::nextEventCycle(uint64_t fallback) const noexcept
++    {
++        if (m_handlers.empty())
++            return fallback;
++        uint64_t earliest = fallback;
++        for (const Handler &h : m_handlers)
++        {
++            const uint64_t candidate = (h.startEnd == 0) ? m_nextStartCycle : m_nextEndCycle;
++            earliest = std::min(earliest, candidate);
++        }
++        return earliest;
++    }
+ }
+diff --git a/ps2xIOP/src/emulator/imports/iop_vblank.h b/ps2xIOP/src/emulator/imports/iop_vblank.h
+index 1cabae7..e43c439 100644
+--- a/ps2xIOP/src/emulator/imports/iop_vblank.h
++++ b/ps2xIOP/src/emulator/imports/iop_vblank.h
+@@ -1,10 +1,12 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <vector>
+ 
+ namespace ps2x::iop::detail
+ {
+     struct IopCpuState;
++    class IopGuestExecutor;
+     class IopKernel;
+ 
+     class IopVblank
+@@ -12,9 +14,25 @@ namespace ps2x::iop::detail
+     public:
+         explicit IopVblank(IopKernel &kernel) noexcept;
+ 
++        void reset() noexcept;
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
++        void serviceDue(uint64_t currentCycle, IopGuestExecutor &executor);
++        [[nodiscard]] uint64_t nextEventCycle(uint64_t fallback) const noexcept;
+ 
+     private:
++        struct Handler
++        {
++            int startEnd = 0;
++            int priority = 0;
++            uint32_t function = 0u;
++            uint32_t arg = 0u;
++            uint32_t gp = 0u;
++        };
++
+         IopKernel &m_kernel;
++        std::vector<Handler> m_handlers;
++        uint64_t m_nextStartCycle = 0u;
++        uint64_t m_nextEndCycle = 0u;
++        bool m_servicing = false;
+     };
+ }
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 0baa4ca..07999cb 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -19,6 +19,9 @@
+ #include "iop_emulator_const.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ #include <functional>
+ #include <cctype>
+ #include <map>
+@@ -121,6 +124,9 @@ namespace ps2x::iop::detail
+         void reset()
+         {
+             memory.reset();
++            // Mark the dedicated call stack arena owned so stack-allocated buffers
++            // (e.g. MCSERV's 192-byte mcGetInfo reply) pass sceSifSetDma ownership checks.
++            memory.zeroRam(kCallStackBase, kCallStackLimit - kCallStackBase);
+             attachMemoryCard();
+             kernel.reset();
+             modules.clear();
+@@ -129,6 +135,7 @@ namespace ps2x::iop::detail
+             cdvd.reset();
+             intrman.reset();
+             timrman.reset();
++            vblank.reset();
+             ioman.reset();
+             pendingDmaInterrupts.clear();
+             earliestDmaInterrupt = UINT64_MAX;
+@@ -463,6 +470,8 @@ namespace ps2x::iop::detail
+                     servicePendingDmaInterrupts();
+                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
+                     servicePendingGuestCallbacks();
++                if (totalCycles >= kernel.earliestAlarmCycle())
++                    kernel.serviceDueAlarms(totalCycles, *this);
+             }
+             activeCpu = previous;
+             return static_cast<uint32_t>(totalInstructions - start);
+@@ -619,6 +628,8 @@ namespace ps2x::iop::detail
+                     servicePendingDmaInterrupts();
+                     servicePendingGuestCallbacks();
+                     timrman.serviceDue(totalCycles, *this);
++                    vblank.serviceDue(totalCycles, *this);
++                    kernel.serviceDueAlarms(totalCycles, *this);
+                     IopThread *next = kernel.beginNextReady(totalCycles);
+                     if (!next)
+                     {
+@@ -628,6 +639,7 @@ namespace ps2x::iop::detail
+                         if (!pendingGuestCallbacks.empty())
+                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+                         nextWake = timrman.nextEventCycle(nextWake);
++                        nextWake = vblank.nextEventCycle(nextWake);
+                         // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
+                         nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
+                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
+@@ -652,15 +664,21 @@ namespace ps2x::iop::detail
+         void waitOutsideThread(std::string_view library, uint16_t ordinal, const CpuState &cpu)
+         {
+             constexpr uint64_t kSliceCycles = 2048u;
+-            constexpr uint64_t kGiveUpCycles = kIopClockHz; // a second of IOP time; then fall back to not blocking
++            uint64_t giveUpCycles = kIopClockHz; // DelayThread keeps a 1s cap
+             std::function<bool()> ready;
+             uint64_t wakeCycle = 0u;
+             if (iequals(library, "thevent") && ordinal == 10u) // WaitEventFlag
++            {
++                giveUpCycles = kIopClockHz / 20u; // 50 ms (~3 VBlanks) avoids multi-second stalls on leaked locks
+                 ready = [&, id = static_cast<int>(cpu.gpr[4]), bits = cpu.gpr[5], mode = cpu.gpr[6]]()
+                 { return kernel.eventFlagReady(id, bits, mode); };
++            }
+             else if (iequals(library, "thsemap") && ordinal == 8u) // WaitSema
++            {
++                giveUpCycles = kIopClockHz / 20u; // 50 ms (~3 VBlanks) avoids multi-second stalls on leaked locks
+                 ready = [&, id = static_cast<int>(cpu.gpr[4])]()
+                 { return kernel.semaphoreReady(id); };
++            }
+             else if ((iequals(library, "thbase") || iequals(library, "threadman")) && ordinal == 33u) // DelayThread
+             {
+                 wakeCycle = totalCycles + (static_cast<uint64_t>(cpu.gpr[4]) * kIopClockHz + 999'999ull) / 1'000'000ull;
+@@ -672,9 +690,27 @@ namespace ps2x::iop::detail
+ 
+             // The waiting handler's instruction budget must not be spent by the code that runs meanwhile.
+             const uint64_t instructionsBefore = totalInstructions;
+-            const uint64_t giveUp = totalCycles + kGiveUpCycles;
++            const uint64_t startCycles = totalCycles;
++            const uint64_t giveUp = totalCycles + giveUpCycles;
+             while (!ready() && totalCycles < giveUp)
+                 runCycles(wakeCycle != 0u ? std::min(kSliceCycles, std::max<uint64_t>(wakeCycle - totalCycles, 1u)) : kSliceCycles);
++            const uint64_t cyclesSpent = totalCycles - startCycles;
++            const bool hitGiveUp = !ready() && totalCycles >= giveUp;
++            static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++            if (s_diagBl1 && (cyclesSpent >= 500'000u || hitGiveUp))
++            {
++                static std::atomic<uint32_t> s_waitLogCount{0u};
++                if (s_waitLogCount.fetch_add(1u, std::memory_order_relaxed) < 15u)
++                {
++                    std::fprintf(stderr,
++                                 "[iop:wait] lib=%.*s ord=%u a0=0x%x cycles=%llu hitGiveUp=%d\n",
++                                 static_cast<int>(library.size()), library.data(),
++                                 static_cast<unsigned>(ordinal),
++                                 cpu.gpr[4],
++                                 static_cast<unsigned long long>(cyclesSpent),
++                                 hitGiveUp ? 1 : 0);
++                }
++            }
+             totalInstructions = instructionsBefore;
+         }
+ 
+@@ -689,9 +725,25 @@ namespace ps2x::iop::detail
+             const auto mustWait = [&]()
+             { return kernel.hasCriticalSectionInProgress() || (priority >= 0 && kernel.hasReadyAtOrAbove(priority)); };
+             constexpr uint64_t kSliceCycles = 2048u;
++            const uint64_t startCycles = totalCycles;
+             const uint64_t giveUp = totalCycles + kIopClockHz; // a busy-looping thread must not hang the EE
+             while (mustWait() && totalCycles < giveUp)
+                 runCycles(kSliceCycles);
++            const uint64_t cyclesSpent = totalCycles - startCycles;
++            const bool hitGiveUp = mustWait() && totalCycles >= giveUp;
++            static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++            if (s_diagBl1 && (cyclesSpent >= 500'000u || hitGiveUp))
++            {
++                static std::atomic<uint32_t> s_rpcWaitLogCount{0u};
++                if (s_rpcWaitLogCount.fetch_add(1u, std::memory_order_relaxed) < 15u)
++                {
++                    std::fprintf(stderr,
++                                 "[iop:wait] handleRpc sid=0x%x fn=0x%x cycles=%llu hitGiveUp=%d\n",
++                                 request.sid, request.function,
++                                 static_cast<unsigned long long>(cyclesSpent),
++                                 hitGiveUp ? 1 : 0);
++                }
++            }
+             return rpc.handleRpc(request, *this);
+         }
+ 
+@@ -937,6 +989,16 @@ namespace ps2x::iop::detail
+             m_impl->runCycles(iopCycles);
+     }
+ 
++    bool IopEmulator::wakeupThread(int32_t threadId) noexcept
++    {
++        return m_impl->kernel.wakeupThread(static_cast<int>(threadId));
++    }
++
++    void IopEmulator::setPadInputState(uint16_t buttons, uint8_t rx, uint8_t ry, uint8_t lx, uint8_t ly) noexcept
++    {
++        m_impl->memory.setPadInputState(buttons, rx, ry, lx, ly);
++    }
++
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
+     {
+         return m_impl->handleRpc(request);
+diff --git a/ps2xIOP/src/emulator/iop_emulator.h b/ps2xIOP/src/emulator/iop_emulator.h
+index d016e0e..d5f50b5 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.h
++++ b/ps2xIOP/src/emulator/iop_emulator.h
+@@ -26,6 +26,8 @@ namespace ps2x::iop::detail
+         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);
+         [[nodiscard]] int32_t findModuleByAddress(uint32_t address) const noexcept;
+         void runEeCycles(uint64_t eeCycles) noexcept;
++        [[nodiscard]] bool wakeupThread(int32_t threadId) noexcept;
++        void setPadInputState(uint16_t buttons, uint8_t rx, uint8_t ry, uint8_t lx, uint8_t ly) noexcept;
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
+         void onSifTransfer(const SifTransfer &transfer);
+diff --git a/ps2xIOP/src/emulator/iop_emulator_const.h b/ps2xIOP/src/emulator/iop_emulator_const.h
+index 7004597..22c84b3 100644
+--- a/ps2xIOP/src/emulator/iop_emulator_const.h
++++ b/ps2xIOP/src/emulator/iop_emulator_const.h
+@@ -10,6 +10,6 @@ constexpr uint64_t kIopClockHz = 36'864'000ull;
+ constexpr uint64_t kVblankPeriodCycles = (kIopClockHz * 1001ull + 30'000ull) / 60'000ull;
+ constexpr uint64_t kVblankEndPhaseCycles = kVblankPeriodCycles / 16ull;
+ constexpr uint32_t kDefaultSlice = 256u;
+-constexpr uint32_t kMaxCallInstructions = 2'000'000u;
++constexpr uint32_t kMaxCallInstructions = 32'000'000u;
+ constexpr uint32_t kModuleLoadBase = 0x00010000u;
+ constexpr uint32_t kStackGuardBytes = 64u;
+\ No newline at end of file
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+index a95a463..394cde7 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -7,6 +7,9 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <vector>
+@@ -21,6 +24,7 @@ namespace ps2x::iop::detail
+     void IopRpcBridge::reset()
+     {
+         m_servers.clear();
++        m_boundEeClients.clear();
+         m_nextDmaId = 1u;
+         m_sifInitialized = false;
+     }
+@@ -40,12 +44,69 @@ namespace ps2x::iop::detail
+             return true;
+         case 7: // sceSifSetDma
+         {
++            static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++            static std::atomic<uint32_t> s_iopDmaLogs{0u};
++            auto logIopDma = [&](uint32_t src, uint32_t dst, uint32_t sz, const char *status, const uint8_t *buf)
++            {
++                if (!s_diagBl1)
++                    return;
++                const uint32_t n = s_iopDmaLogs.fetch_add(1u, std::memory_order_relaxed);
++                uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
++                if (buf && sz >= 16u)
++                {
++                    std::memcpy(&w0, buf + 0, 4);
++                    std::memcpy(&w1, buf + 4, 4);
++                    std::memcpy(&w2, buf + 8, 4);
++                    std::memcpy(&w3, buf + 12, 4);
++                }
++                const bool isPadBtn = (sz == 128u && buf && w0 != 0u && ((w0 >> 16u) != 0xFFFFu));
++                if (isPadBtn)
++                {
++                    static std::atomic<uint32_t> s_padBtnLogs{0u};
++                    if (s_padBtnLogs.fetch_add(1u, std::memory_order_relaxed) < 10u)
++                    {
++                        uint32_t frame = 0u;
++                        std::memcpy(&frame, buf + 0x58, 4);
++                        std::fprintf(stderr,
++                                     "[diag:iop_dma:btn] n=%u dst=0x%x w0=0x%08x w1=0x%08x frame=%u st=%u/%u\n",
++                                     n, dst, w0, w1, frame, buf[0x70], buf[0x71]);
++                    }
++                }
++                if (sz == 128u && buf && (n % 60u == 0u))
++                {
++                    static std::atomic<uint32_t> s_padPeriodicLogs{0u};
++                    if (s_padPeriodicLogs.fetch_add(1u, std::memory_order_relaxed) < 6u)
++                    {
++                        uint32_t frame = 0u;
++                        std::memcpy(&frame, buf + 0x58, 4);
++                        std::fprintf(stderr,
++                                     "[diag:iop_dma:pad] n=%u dst=0x%x w0=0x%08x w1=0x%08x frame=%u st=%u/%u\n",
++                                     n, dst, w0, w1, frame, buf[0x70], buf[0x71]);
++                    }
++                }
++                if (n < 15u)
++                {
++                    if (buf && sz >= 16u)
++                    {
++                        std::fprintf(stderr,
++                                     "[diag:iop_dma] n=%u src=0x%x dst=0x%x size=%u status=%s w0=0x%08x w1=0x%08x w2=0x%08x w3=0x%08x\n",
++                                     n, src, dst, sz, status, w0, w1, w2, w3);
++                    }
++                    else
++                    {
++                        std::fprintf(stderr,
++                                     "[diag:iop_dma] n=%u src=0x%x dst=0x%x size=%u status=%s\n",
++                                     n, src, dst, sz, status);
++                    }
++                }
++            };
+             constexpr uint32_t kDescriptorSize = 16u;
+             constexpr uint32_t kMaxDescriptors = 32u;
+             const uint32_t descriptorAddress = cpu.gpr[4];
+             const uint32_t descriptorCount = cpu.gpr[5];
+             if (descriptorAddress == 0u || descriptorCount == 0u || descriptorCount > kMaxDescriptors)
+             {
++                logIopDma(descriptorAddress, 0u, descriptorCount, "bad_desc", nullptr);
+                 setV0(0u);
+                 return true;
+             }
+@@ -61,6 +122,7 @@ namespace ps2x::iop::detail
+             const size_t descriptorBytes = static_cast<size_t>(descriptorCount) * kDescriptorSize;
+             if (!m_memory.readRam(descriptorAddress, descriptorWords.data(), descriptorBytes))
+             {
++                logIopDma(descriptorAddress, 0u, static_cast<uint32_t>(descriptorBytes), "bad_desc_read", nullptr);
+                 setV0(0u);
+                 return true;
+             }
+@@ -79,6 +141,7 @@ namespace ps2x::iop::detail
+                 const uint32_t size = static_cast<uint32_t>(signedSize);
+                 if (!m_memory.ownsRamRange(source, size))
+                 {
++                    logIopDma(source, destination, size, "unowned_ram", nullptr);
+                     setV0(0u);
+                     return true;
+                 }
+@@ -96,6 +159,7 @@ namespace ps2x::iop::detail
+                 const PendingTransfer &transfer = pending[i];
+                 if (!m_host.readGuest(transfer.destination, scratch.data(), transfer.size))
+                 {
++                    logIopDma(transfer.source, transfer.destination, transfer.size, "bad_read_guest", nullptr);
+                     setV0(0u);
+                     return true;
+                 }
+@@ -106,9 +170,11 @@ namespace ps2x::iop::detail
+                 const PendingTransfer &transfer = pending[i];
+                 if (!m_memory.readRam(transfer.source, scratch.data(), transfer.size) || !m_host.writeGuest(transfer.destination, scratch.data(), transfer.size))
+                 {
++                    logIopDma(transfer.source, transfer.destination, transfer.size, "bad_write_guest", nullptr);
+                     setV0(0u);
+                     return true;
+                 }
++                logIopDma(transfer.source, transfer.destination, transfer.size, "ok", scratch.data());
+             }
+ 
+             const uint32_t dmaId = m_nextDmaId++;
+@@ -148,10 +214,82 @@ namespace ps2x::iop::detail
+         case 10:
+         case 11:
+         case 14: // InitRpc
+-        case 15:
+-        case 16:
++            m_sifInitialized = true;
+             setV0(0);
+             return true;
++        case 15: // sceSifBindRpc(cd, sid, mode)
++        {
++            const uint32_t clientData = cpu.gpr[4];
++            const uint32_t sid = cpu.gpr[5];
++            const uint32_t serverPtr = m_host.findEeRpcServer(sid);
++            if (clientData != 0u && m_memory.ownsRamRange(clientData, 0x28u))
++            {
++                m_memory.write32(clientData + 0x0Cu, 0u);
++                m_memory.write32(clientData + 0x24u, serverPtr);
++            }
++            if (serverPtr != 0u)
++            {
++                m_boundEeClients[clientData] = sid;
++            }
++            setV0(0);
++            return true;
++        }
++        case 16: // sceSifCallRpc(cd, fno, mode, send, ssize, recv, rsize, end_func, end_param)
++        {
++            const uint32_t clientData = cpu.gpr[4];
++            const uint32_t fno = cpu.gpr[5];
++            const uint32_t mode = cpu.gpr[6];
++            const uint32_t sendAddr = cpu.gpr[7];
++            const uint32_t sp = cpu.gpr[29];
++            const uint32_t sendSize = m_memory.read32(sp + 16u);
++            const uint32_t recvAddr = m_memory.read32(sp + 20u);
++            const uint32_t recvSize = m_memory.read32(sp + 24u);
++
++            const auto bound = m_boundEeClients.find(clientData);
++            if (bound == m_boundEeClients.end())
++            {
++                setV0(static_cast<uint32_t>(-1));
++                return true;
++            }
++
++            std::vector<uint8_t> sendBuf;
++            if (sendAddr != 0u && sendSize > 0u)
++            {
++                if (!m_memory.ownsRamRange(sendAddr, sendSize))
++                {
++                    setV0(static_cast<uint32_t>(-1));
++                    return true;
++                }
++                sendBuf.resize(sendSize);
++                if (!m_memory.readRam(sendAddr, sendBuf.data(), sendSize))
++                {
++                    setV0(static_cast<uint32_t>(-1));
++                    return true;
++                }
++            }
++
++            const int32_t wakeTid = ((mode & 1u) == 0u && m_kernel.inThread())
++                                        ? static_cast<int32_t>(m_kernel.currentThreadId())
++                                        : -1;
++            if (!m_host.callEeRpc(bound->second,
++                                  fno,
++                                  sendBuf.empty() ? nullptr : sendBuf.data(),
++                                  sendSize,
++                                  recvAddr,
++                                  recvSize,
++                                  wakeTid))
++            {
++                setV0(static_cast<uint32_t>(-1));
++                return true;
++            }
++
++            if (wakeTid > 0)
++            {
++                m_kernel.sleepCurrent(cpu);
++            }
++            setV0(0);
++            return true;
++        }
+         case 12: // sceSifSendCmd
+         case 13: // isceSifSendCmd
+         {
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.h b/ps2xIOP/src/emulator/services/iop_rpc.h
+index 698b3eb..625de1e 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.h
++++ b/ps2xIOP/src/emulator/services/iop_rpc.h
+@@ -75,6 +75,7 @@ namespace ps2x::iop::detail
+         IopMemory &m_memory;
+         IopKernel &m_kernel;
+         std::unordered_map<uint32_t, RpcServer> m_servers;
++        std::unordered_map<uint32_t, uint32_t> m_boundEeClients;
+         uint32_t m_nextDmaId = 1u;
+         bool m_sifInitialized = false;
+     };
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+index 58ae756..4363a46 100644
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -174,6 +174,16 @@ namespace ps2x::iop
+         m_impl->emulator.runEeCycles(eeCycles);
+     }
+ 
++    bool IopSubsystem::wakeupThread(int32_t threadId) noexcept
++    {
++        return m_impl->emulator.wakeupThread(threadId);
++    }
++
++    void IopSubsystem::setPadInputState(uint16_t buttons, uint8_t rx, uint8_t ry, uint8_t lx, uint8_t ly) noexcept
++    {
++        m_impl->emulator.setPadInputState(buttons, rx, ry, lx, ly);
++    }
++
+     RpcAbi IopSubsystem::selectRpcAbi(const RpcAbiRequest &request) const
+     {
+         for (const auto &service : m_impl->coreServices)
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index 113b1b2..43a6387 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -3,11 +3,14 @@
+ #include "ps2_runtime.h"
+ #include "ps2_stubs.h"
+ #include "Kernel/Stubs/SIF.h"
++#include "Kernel/Syscalls/RPC.h"
+ #include "runtime/ps2_memory.h"
+ #include "Kernel/Stubs/MemoryCard.h"
+ #include "Kernel/Syscalls/Common.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <iostream>
+@@ -269,6 +272,43 @@ void PS2IopHostAdapter::audioCommand(uint32_t sid,
+ 
+ void PS2IopHostAdapter::audioOutput(const int16_t *samples, size_t frames)
+ {
++    static std::atomic<uint64_t> s_calls{0u};
++    static std::atomic<uint64_t> s_totalFrames{0u};
++    static std::atomic<uint64_t> s_nonZeroSamples{0u};
++    static std::atomic<uint32_t> s_logs{0u};
++    static std::atomic<bool> s_loggedNonZero{false};
++
++    const uint64_t callIdx = s_calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
++    const uint64_t prevFrames = s_totalFrames.fetch_add(frames, std::memory_order_relaxed);
++    const uint64_t totalFrames = prevFrames + frames;
++
++    uint64_t batchNonZero = 0u;
++    if (samples != nullptr && frames > 0u)
++    {
++        const size_t sampleCount = frames * 2u;
++        for (size_t i = 0u; i < sampleCount; ++i)
++        {
++            if (samples[i] != 0)
++                ++batchNonZero;
++        }
++    }
++    const uint64_t totalNonZero = s_nonZeroSamples.fetch_add(batchNonZero, std::memory_order_relaxed) + batchNonZero;
++
++    const bool firstNonZero = (batchNonZero > 0u) && !s_loggedNonZero.exchange(true, std::memory_order_relaxed);
++    const bool periodic = (totalFrames / 48000u) > (prevFrames / 48000u);
++    const bool periodic5s = (totalFrames / 240000u) > (prevFrames / 240000u);
++    static const bool s_diagBl1 = std::getenv("PS2X_DIAG_BL1") != nullptr;
++    if (callIdx == 1u || firstNonZero || periodic || (s_diagBl1 && periodic5s))
++    {
++        const uint32_t logIdx = s_logs.fetch_add(1u, std::memory_order_relaxed);
++        if (firstNonZero || logIdx < 5u || (s_diagBl1 && periodic5s))
++        {
++            std::cerr << "[verify:audio] calls=" << callIdx
++                      << " totalFrames=" << totalFrames
++                      << " nonZeroSamples=" << totalNonZero << std::endl;
++        }
++    }
++
+     m_audioOutput.submit(samples, frames);
+ }
+ 
+@@ -522,6 +562,33 @@ bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
+                                          packetSize);
+ }
+ 
++uint32_t PS2IopHostAdapter::findEeRpcServer(uint32_t sid) const
++{
++    return ps2_syscalls::findRegisteredEeRpcServer(sid);
++}
++
++bool PS2IopHostAdapter::callEeRpc(uint32_t sid,
++                                  uint32_t fno,
++                                  const void *sendData,
++                                  uint32_t sendSize,
++                                  uint32_t iopRecvAddr,
++                                  uint32_t recvSize,
++                                  int32_t wakeIopThreadId)
++{
++    uint8_t *const rdram = m_activeRdram
++                               ? m_activeRdram
++                               : m_runtime.memory().getRDRAM();
++    return ps2_syscalls::dispatchEeRpcCall(rdram,
++                                          &m_runtime,
++                                          sid,
++                                          fno,
++                                          sendData,
++                                          sendSize,
++                                          iopRecvAddr,
++                                          recvSize,
++                                          wakeIopThreadId);
++}
++
+ void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)
+ {
+     const char *prefix = "[ps2xIOP]";
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+index ebe81e7..fb16d9c 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h
+@@ -85,6 +85,14 @@ public:
+                              uint32_t a3,
+                              uint32_t *resultAddress) override;
+     bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize) override;
++    uint32_t findEeRpcServer(uint32_t sid) const override;
++    bool callEeRpc(uint32_t sid,
++                   uint32_t fno,
++                   const void *sendData,
++                   uint32_t sendSize,
++                   uint32_t iopRecvAddr,
++                   uint32_t recvSize,
++                   int32_t wakeIopThreadId) override;
+ 
+     void log(ps2x::iop::LogLevel level, std::string_view message) override;
+ 

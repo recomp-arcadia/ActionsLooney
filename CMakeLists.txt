@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(LTBIA_BUILD_PREPARE "Build ltbia_prepare ISO/CHD extractor" ON)
 option(LTBIA_BUILD_PS2RECOMP "Include ran-j/PS2Recomp submodule" ON)
+option(LTBIA_GS_SDLGPU "Build SDL3 GPU hardware GS backend (dq8-gfx)" ON)
 
 # Cross-platform x64 host definitions
 if(MSVC)
@@ -28,6 +29,8 @@ endif()
 # Configure PS2Recomp (runtime only in root build; ps2_recomp is built in build/ps2recomp)
 if(LTBIA_BUILD_PS2RECOMP)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/PS2Recomp/CMakeLists.txt")
+        find_package(Git REQUIRED)
+        include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/framework_patches.cmake")
         set(PS2X_BUILD_RECOMP OFF CACHE BOOL "" FORCE)
         set(PS2X_BUILD_ANALYZER OFF CACHE BOOL "" FORCE)
         set(PS2X_BUILD_TEST OFF CACHE BOOL "" FORCE)
@@ -68,6 +71,12 @@ if(LTBIA_BUILD_PS2RECOMP)
             )
 
             target_link_libraries(ltbia_recomp PRIVATE ps2_runtime)
+
+            if(LTBIA_GS_SDLGPU AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/dq8-gfx/CMakeLists.txt")
+                add_subdirectory(thirdparty/dq8-gfx)
+                target_link_libraries(ltbia_recomp PRIVATE dq8_gfx_sdlgpu)
+                target_compile_definitions(ltbia_recomp PRIVATE LTBIA_HAS_SDLGPU=1)
+            endif()
 
             if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
                 target_sources(ltbia_recomp PRIVATE

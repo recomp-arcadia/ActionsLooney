@@ -2,6 +2,9 @@
 #include "runtime/ee_scheduler.h"
 #include "games_database.h"
 #include "overrides.h"
+#if defined(LTBIA_HAS_SDLGPU)
+#include "gfx/backends/sdlgpu/sdlgpu_backend.h"
+#endif
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
 #endif
@@ -158,6 +161,39 @@ int main(int argc, char *argv[])
             std::cerr << "Failed to initialize PS2 runtime" << std::endl;
             return 1;
         }
+
+#if defined(LTBIA_HAS_SDLGPU)
+        {
+            const char *gsEnv = std::getenv("LTBIA_GS");
+            const bool wantSw = gsEnv && (std::strcmp(gsEnv, "sw") == 0 || std::strcmp(gsEnv, "cpu") == 0);
+            if (!wantSw)
+            {
+                std::string gpuError;
+                auto sdlGpu = dq8::gfx::createSdlGpuBackend(gpuError);
+                if (sdlGpu)
+                {
+                    uint32_t scale = 1u;
+                    if (const char *scaleEnv = std::getenv("LTBIA_GS_SCALE"); scaleEnv && *scaleEnv)
+                    {
+                        scale = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(scaleEnv, nullptr, 10)), 1u, 4u);
+                    }
+                    sdlGpu->setResolutionScale(scale);
+                    std::cerr << "[main] GS backend: sdlgpu (" << sdlGpu->driverName()
+                              << "), internal scale " << sdlGpu->resolutionScale() << "x" << std::endl;
+                    runtime.gs().setRasterBackend(std::move(sdlGpu));
+                }
+                else
+                {
+                    std::cerr << "[main] SDL GPU backend unavailable (" << gpuError
+                              << "); falling back to software rasterizer" << std::endl;
+                }
+            }
+            else
+            {
+                std::cerr << "[main] GS backend: software (LTBIA_GS=" << gsEnv << ")" << std::endl;
+            }
+        }
+#endif
 
         if (!runtime.loadELF(filePathStr))
         {
