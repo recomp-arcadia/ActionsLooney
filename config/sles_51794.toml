@@ -19,6 +19,13 @@ stubs = [
 untracked_stubs = [
 ]
 skip = []
+entry_points = [
+    "0x0024a2f0",
+    "0x002bd7e0",
+    "0x002c2f78",
+    "0x002c3140",
+    "0x002c32f8",
+]
 
 [ghidra_export]
 function_count = 4809
